@@ -142,7 +142,7 @@ index 803dbdc..b15a280 100644
          capabilities.preferHDR = description.dedicatedVideoMemory > (512 * 1024 * 1024);
          capabilities.samplerMirrorClampToEdge = true;
 diff --git a/plume_metal.cpp b/plume_metal.cpp
-index 2f9ab2a..9f2e205 100644
+index 2f9ab2a..1aec31e 100644
 --- a/plume_metal.cpp
 +++ b/plume_metal.cpp
 @@ -9,12 +9,14 @@
@@ -636,18 +636,41 @@ index 2f9ab2a..9f2e205 100644
              activeRenderEncoder->setLabel(MTLSTR("Graphics Render Encoder"));
  
              barrierWait(MetalBarrierStage::GRAPHICS, activeRenderEncoder);
-@@ -3729,6 +3966,10 @@ namespace plume {
+@@ -3729,17 +3966,25 @@ namespace plume {
  
          // Create a new command buffer to encode the wait semaphores into
          MetalAutoreleasePool releasePool;
+-        MTL::CommandBuffer* cmdBuffer = mtl->commandBufferWithUnretainedReferences();
+-        cmdBuffer->setLabel(MTLSTR("Wait Command Buffer"));
+-        cmdBuffer->enqueue();
 +        {
 +            std::lock_guard lock(device->resourcesMutex);
 +            device->flushRetiredResources();
 +        }
-         MTL::CommandBuffer* cmdBuffer = mtl->commandBufferWithUnretainedReferences();
-         cmdBuffer->setLabel(MTLSTR("Wait Command Buffer"));
-         cmdBuffer->enqueue();
-@@ -3887,7 +4128,6 @@ namespace plume {
++        // (only with something to wait for: an empty command buffer was committed every frame,
++        // one more kernel submit for nothing; gtav 12-06)
++        if (waitSemaphoreCount > 0) {
++            MTL::CommandBuffer* cmdBuffer = mtl->commandBufferWithUnretainedReferences();
++            cmdBuffer->setLabel(MTLSTR("Wait Command Buffer"));
++            cmdBuffer->enqueue();
++
++            for (uint32_t i = 0; i < waitSemaphoreCount; i++) {
++                MetalCommandSemaphore *interfaceSemaphore = static_cast<MetalCommandSemaphore *>(waitSemaphores[i]);
++                cmdBuffer->encodeWait(interfaceSemaphore->mtl, interfaceSemaphore->mtlEventValue++);
++            }
+ 
+-        for (uint32_t i = 0; i < waitSemaphoreCount; i++) {
+-            MetalCommandSemaphore *interfaceSemaphore = static_cast<MetalCommandSemaphore *>(waitSemaphores[i]);
+-            cmdBuffer->encodeWait(interfaceSemaphore->mtl, interfaceSemaphore->mtlEventValue++);
++            cmdBuffer->commit();
+         }
+ 
+-        cmdBuffer->commit();
+-
+         // Commit all command lists except the last one
+ 
+         for (uint32_t i = 0; i < commandListCount - 1; i++) {
+@@ -3887,7 +4132,6 @@ namespace plume {
          capabilities.uma = mtl->hasUnifiedMemory();
          capabilities.gpuUploadHeap = capabilities.uma;
          capabilities.queryPools = timestampCounterSet != nullptr;
@@ -655,7 +678,7 @@ index 2f9ab2a..9f2e205 100644
          capabilities.samplerMirrorClampToEdge = true;
  
  #if PLUME_IOS
-@@ -4001,6 +4241,10 @@ namespace plume {
+@@ -4001,6 +4245,10 @@ namespace plume {
          return std::make_unique<MetalFramebuffer>(this, desc);
      }
  
@@ -666,7 +689,7 @@ index 2f9ab2a..9f2e205 100644
      std::unique_ptr<RenderQueryPool> MetalDevice::createQueryPool(uint32_t queryCount) {
          return std::make_unique<MetalQueryPool>(this, queryCount);
      }
-@@ -4223,8 +4467,11 @@ namespace plume {
+@@ -4223,8 +4471,11 @@ namespace plume {
              if (residencySet != nullptr) {
                  residencySet->addAllocation(resource);
                  residencySet->commit();
@@ -678,7 +701,7 @@ index 2f9ab2a..9f2e205 100644
                  gpuAddressableResources.push_back(resource);
              }
          }
-@@ -4238,14 +4485,51 @@ namespace plume {
+@@ -4238,14 +4489,51 @@ namespace plume {
                  residencySet->commit();
              }
              if (addressable) {
