@@ -75,6 +75,9 @@ REXCVAR_DECLARE(std::string, gtav_native);
 REXCVAR_DEFINE_BOOL(gtav_native_sample_memo, true, "GTAV",
                     "Native renderer: a buffer's change fingerprint taken once a frame (reused while no write "
                     "reached it)");
+REXCVAR_DEFINE_BOOL(gtav_native_sample_memo_unguarded, true, "GTAV",
+                    "Native renderer: the per-frame buffer fingerprint memo without draw_guard too (iPhone): "
+                    "within one frame");
 REXCVAR_DEFINE_BOOL(gtav_native_snapshot_draws, false, "GTAV",
                     "Copy every draw's vertex and index data at the D3D call instead of reading guest "
                     "memory when the frame is recorded");
@@ -1020,9 +1023,15 @@ static uint64_t g_copy_bytes[3][2];
 // across the G-buffer and the shadow cascades): reused while no write fault reached its pages
 // (draw_guard protects them from its first draw on). Its 16 cache misses were ~20% of the game's
 // render thread.
+// Without draw_guard (the iPhone) the memo still holds within a frame: a buffer rewritten between
+// two of its draws then fails the later draw's torn check (ValidateBuffer), which keeps the old copy
+// for that frame, the same as a rewrite after the draw. (--gtav_native_sample_memo_unguarded)
 static uint32_t SampleOnce(uint32_t physical, uint32_t size) {
   const uint8_t* p = REX_KERNEL_MEMORY()->TranslatePhysical(physical);
-  if (!REXCVAR_GET(gtav_native_sample_memo) || !draw_guard::Enabled() || size > (2u << 20)) return CaptureSample(p, size);
+  const bool guarded = draw_guard::Enabled();
+  if (!REXCVAR_GET(gtav_native_sample_memo) || (!guarded && !REXCVAR_GET(gtav_native_sample_memo_unguarded)) ||
+      size > (2u << 20))
+    return CaptureSample(p, size);
   struct Entry {
     uint32_t physical = 0, size = 0, sample = 0;
     uint64_t frame = ~0ull, epochs = 0;
@@ -1030,7 +1039,7 @@ static uint32_t SampleOnce(uint32_t physical, uint32_t size) {
   static thread_local std::vector<Entry> memo(4096);
   const uint64_t frame = g_frame.load(std::memory_order_relaxed);
   Entry& e = memo[((physical >> 4) ^ (size * 2654435761u)) & 4095];
-  const uint64_t epochs = draw_guard::WriteEpochs(physical, size);
+  const uint64_t epochs = guarded ? draw_guard::WriteEpochs(physical, size) : 0;
   if (e.physical == physical && e.size == size && e.frame == frame && e.epochs == epochs) return e.sample;
   e = {physical, size, CaptureSample(p, size), frame, epochs};
   return e.sample;

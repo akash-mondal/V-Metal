@@ -1588,10 +1588,13 @@ class Renderer {
     // frames are 33 ms: every frame was a "hitch" and the log grew by megabytes a minute), with what
     // this frame cost.
 #if (defined(__APPLE__) && TARGET_OS_IPHONE)
-    constexpr double kHitchMs = 50.0;
+    constexpr double kHitchBaseMs = 50.0;
 #else
-    constexpr double kHitchMs = 25.0;
+    constexpr double kHitchBaseMs = 25.0;
 #endif
+    // (and at least 1.5 frames of the frame-rate lock: a Mac locked to 30 fps logged every frame)
+    const int32_t hitch_lock = REXCVAR_GET(gtav_fps_limit);
+    const double kHitchMs = hitch_lock > 0 ? std::max(kHitchBaseMs, 1500.0 / hitch_lock) : kHitchBaseMs;
     double interval = last_present_.time_since_epoch().count() ? ms(present_end - last_present_) : 0;
     last_present_ = present_end;
     if (REXCVAR_GET(gtav_native_frame_log) && backend_ok_) {

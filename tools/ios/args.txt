@@ -7,6 +7,5 @@
 --vsync=false --gtav_native_vsync=false --gtav_fps_limit=0
 --audio_device_frames=256
 --log_level=info --log_file=logs/gtav.log --log_max_file_size_mb=16 --log_max_files=2
---gtav_native_texture_budget_mb=192
 --window_presenter=false
 --gtav_native_fetch_resolves=false

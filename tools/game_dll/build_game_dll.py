@@ -26,7 +26,7 @@ FS = os.path.join(ROOT, "gtav", "fs")
 CXXFLAGS = ["--target=arm64-apple-macos15", "-nostdinc++", "-nostdlibinc", "-fno-stack-protector",
             "-O2", "-std=gnu++23",
             "-mcpu=apple-m1", "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics",
-            "-fno-math-errno", "-w"]
+            "-fno-math-errno", "-DREX_FP_SINGLE_MODE", "-w"]
 LDFLAGS = ["-arch", "arm64", "-platform_version", "macos", "15.0", "15.0", "-dylib",
            "-install_name", "@rpath/gtav_game.dylib", "-dead_strip_dylibs", "-O1"]
 
@@ -60,6 +60,8 @@ def main():
     if a.ios:
         cxxflags = [f for f in cxxflags if not f.startswith(("--target=", "-mcpu="))] + \
             ["--target=arm64-apple-ios17.0", "-mcpu=apple-a14"]
+    # (GTAV_EXTRA_CXXFLAGS: flag experiments, e.g. A/B builds)
+    cxxflags = cxxflags + os.environ.get("GTAV_EXTRA_CXXFLAGS", "").split()
     obj_dir = os.path.join(a.out, "obj")
     os.makedirs(obj_dir, exist_ok=True)
 

@@ -187,11 +187,23 @@ REXCVAR_DEFINE_DOUBLE(gtav_native_depth_slope_scale, 1.0, "GTAV",
 REXCVAR_DEFINE_DOUBLE(gtav_native_farpin_scale, 1.0, "GTAV",
                       "Experiment: scale for far-pinned viewports (min == max depth, e.g. the sky dome at 2^-24)");
 REXCVAR_DEFINE_STRING(gtav_native_skip_ps, "", "GTAV", "Diagnostic: drop draws with these pixel shader hashes");
-REXCVAR_DEFINE_INT32(gtav_native_texture_budget_mb, 1024, "GTAV",
-                     "Decoded texture cache budget: textures idle for 2 s are released above it (unified memory)");
+// Phones (-1, auto): sized from the memory iOS gives the app when the caches are first trimmed, so
+// a 4 GB phone keeps the old 192 MB / 96 MB and an 8 GB one stops re-converting what it streamed a
+// few seconds ago (budget evictions re-untile, re-swap and re-upload on the CPU).
+#if GTAV_MOBILE && defined(__APPLE__)
+#define GTAV_TEXTURE_BUDGET_DEFAULT -1
+#else
+#define GTAV_TEXTURE_BUDGET_DEFAULT 1024
+#endif
+REXCVAR_DEFINE_INT32(gtav_native_texture_budget_mb, GTAV_TEXTURE_BUDGET_DEFAULT, "GTAV",
+                     "Decoded texture cache budget: textures idle for 2 s are released above it (unified memory; "
+                     "-1 = from the memory the app has, iOS)");
 // iPhone: the vertex/index buffer cache had no limit and reached 18,000 buffers (140 MB of Metal
 // memory plus driver objects) within minutes of driving; the app was killed at ~2.2 GB.
-#if GTAV_MOBILE
+#if GTAV_MOBILE && defined(__APPLE__)
+#define GTAV_BUFFER_BUDGET_DEFAULT -1
+#define GTAV_LOW_MEMORY_DEFAULT 600
+#elif GTAV_MOBILE
 #define GTAV_BUFFER_BUDGET_DEFAULT 96
 #define GTAV_LOW_MEMORY_DEFAULT 600
 #else
@@ -201,7 +213,8 @@ REXCVAR_DEFINE_INT32(gtav_native_texture_budget_mb, 1024, "GTAV",
 #define GTAV_LOW_MEMORY_DEFAULT 0
 #endif
 REXCVAR_DEFINE_INT32(gtav_native_buffer_budget_mb, GTAV_BUFFER_BUDGET_DEFAULT, "GTAV",
-                     "Cached vertex/index buffer budget: buffers idle for 2 s are released above it (0: no limit)");
+                     "Cached vertex/index buffer budget: buffers idle for 2 s are released above it (0: no limit, "
+                     "-1 = from the memory the app has, iOS)");
 REXCVAR_DEFINE_INT32(gtav_native_low_memory_mb, GTAV_LOW_MEMORY_DEFAULT, "GTAV",
                      "iOS: below this much memory left before the OS kills the app, the texture and buffer caches "
                      "shrink to half their budgets and release what was idle for 0.5 s (0: off)");
@@ -4717,7 +4730,24 @@ struct Backend::Impl {
     if (low_memory && low_memory_logs++ < 20)
       REXLOG_INFO("[native] low memory: caches shrink to half their budgets");
     const uint64_t min_idle = low_memory ? 30 : 120;
-    uint64_t budget = uint64_t(std::max(64, REXCVAR_GET(gtav_native_texture_budget_mb))) << 20;
+    // Auto budgets (-1): a sixth of the headroom at the first trim for textures (192-768 MB) and a
+    // twelfth for buffers (96-384 MB); fixed from then on, the low-memory halving still applies.
+    static const uint64_t start_headroom_mb = [] {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+      return uint64_t(os_proc_available_memory() >> 20);
+#else
+      return uint64_t(0);
+#endif
+    }();
+    const auto auto_mb = [&](int32_t mb, uint64_t div, uint64_t lo, uint64_t hi) -> int32_t {
+      return mb >= 0 ? mb : int32_t(std::clamp<uint64_t>(start_headroom_mb / div, lo, hi));
+    };
+    const int32_t texture_mb = auto_mb(REXCVAR_GET(gtav_native_texture_budget_mb), 6, 192, 768);
+    const int32_t buffer_mb = auto_mb(REXCVAR_GET(gtav_native_buffer_budget_mb), 12, 96, 384);
+    if (frame == 60)
+      REXLOG_INFO("[native] cache budgets: textures {} MB, buffers {} MB ({} MB headroom at start)", texture_mb,
+                  buffer_mb, start_headroom_mb);
+    uint64_t budget = uint64_t(std::max(64, texture_mb)) << 20;
     if (low_memory) budget /= 2;
     if (frame % 600 == 0) {  // resync the running totals (and report drift once)
       uint64_t tt = 0, bb = 0;
@@ -4732,7 +4762,7 @@ struct Backend::Impl {
     uint64_t buffer_bytes = buffer_bytes_total;
     // Buffers: released entries are erased (169,000 empty ones after an hour of driving) and the
     // memo in front of the map forgets them; the next use converts the guest data again.
-    if (uint64_t bbudget = uint64_t(std::max(0, REXCVAR_GET(gtav_native_buffer_budget_mb))) << 20;
+    if (uint64_t bbudget = uint64_t(std::max(0, buffer_mb)) << 20;
         bbudget && buffer_bytes > (low_memory ? bbudget / 2 : bbudget)) {
       if (low_memory) bbudget /= 2;
       std::vector<std::pair<uint64_t, uint64_t>> idle_buffers;  // checked_frame, key

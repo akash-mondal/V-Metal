@@ -895,10 +895,11 @@ class Installer {
                L"-fno-threadsafe-statics", L"-fno-math-errno", L"-DREX_FP_SINGLE_MODE", L"-w", L"-isystem",
                (root_ / L"ios" / L"include").wstring()};
     } else {
-    // fs/include also holds simde (SSE on NEON, the SDK's own headers).
+    // fs/include also holds simde (SSE on NEON, the SDK's own headers). REX_FP_SINGLE_MODE as the
+    // phones (12-06: -6% CPU, -8% energy on an M5 city flight).
     flags = {L"--target=arm64-apple-macos15", L"-nostdinc++", L"-nostdlibinc", L"-fno-stack-protector",
              L"-O2", L"-std=gnu++23", L"-mcpu=apple-m1", L"-fno-exceptions", L"-fno-rtti",
-             L"-fno-threadsafe-statics", L"-fno-math-errno", L"-w"};
+             L"-fno-threadsafe-statics", L"-fno-math-errno", L"-DREX_FP_SINGLE_MODE", L"-w"};
     }
     flags.insert(flags.end(), {L"-isystem", (fsdir / L"include").wstring(), L"-I", gen.wstring()});
     int jobs = JobCount();

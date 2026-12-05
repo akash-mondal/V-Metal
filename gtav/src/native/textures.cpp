@@ -4,6 +4,7 @@
 // contiguous runs, and every mip is endian-swapped per the fetch constant.
 
 #include "textures.h"
+#include "byteswap_simd.h"
 
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/pipeline/texture/util.h>
@@ -124,6 +125,20 @@ bool GetHostFormat(xenos::TextureFormat format, HostFormat* out) {
 }
 
 void SwapEndian(uint8_t* data, uint32_t size, xenos::Endian endian) {
+  // 16 bytes at a time (byteswap_simd.h), the scalar loops finish the tail: every newly streamed
+  // texture's rows pass through here.
+  uint32_t head = 0;
+  if (endian == xenos::Endian::k8in16 || endian == xenos::Endian::k8in32) {
+    const uint32_t unit = endian == xenos::Endian::k8in16 ? 2 : 4;
+    for (; head + 16 <= size; head += 16) Swap16Bytes(data + head, data + head, unit);
+  }
+#if defined(__aarch64__) || defined(_M_ARM64)
+  if (endian == xenos::Endian::k16in32)
+    for (; head + 16 <= size; head += 16)
+      vst1q_u8(data + head, vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(vld1q_u8(data + head)))));
+#endif
+  data += head;
+  size -= head;
   switch (endian) {
     case xenos::Endian::k8in16:
       for (uint32_t i = 0; i + 2 <= size; i += 2) std::swap(data[i], data[i + 1]);
