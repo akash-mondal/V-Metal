@@ -9,6 +9,7 @@
 
 #include "d3d_map.h"
 #include "frame.h"
+#include "hud.h"
 #include "paths.h"
 #include "renderer.h"
 #include "shaders.h"
@@ -1004,6 +1005,7 @@ void FenceCopiesRecorded(uint64_t frame) {
     }
     if (frame % 300 == 0) {
       auto& st = g_copy_stats;
+      hud::SetFenceCopies(st.bytes, 300);
       REXLOG_INFO("[native] fence copies per 300 frames: {} draws ({} KB, {} more not copied: over the budget), "
                   "GPU waited for the renderer {} times ({:.1f} ms, {} timeouts), {} queued; packet arenas grew {} "
                   "times ({} MB moved); {} copies dropped (no memory for the arena)",

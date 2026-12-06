@@ -7,6 +7,7 @@
 #include "deferred_list.h"
 #include "capture.h"
 #include "frame.h"
+#include "hud.h"
 #include "menu.h"
 #include "controls.h"
 #include "paths.h"
@@ -802,6 +803,7 @@ class Renderer {
       const uint64_t* t = gpu_times_[slot]->getResults();
       if (t[1] > t[0] && t[1] - t[0] < 1000000000ull) {
         timing_.gpu_frame_sum += (t[1] - t[0]) / 1e6;
+        hud::OnGpuFrame((t[1] - t[0]) / 1e6);
         if (last_gpu_end_ && t[0] > last_gpu_end_ && t[0] - last_gpu_end_ < 1000000000ull)
           timing_.gpu_gap_sum += (t[0] - last_gpu_end_) / 1e6;
         timing_.gpu_frames++;
@@ -1145,7 +1147,7 @@ class Renderer {
     } else {
       list->clearColor(0, plume::RenderColor(0.12f, 0.0f, 0.12f, 1.0f));
     }
-    if (backend_ok_ && REXCVAR_GET(gtav_native_fps))
+    if (backend_ok_ && REXCVAR_GET(gtav_native_fps) && !hud::Mode())  // (the HUD shows the fps)
       backend_.DrawCounter(list, fps_value_, 8, 8, std::max(1u, h / 720), target_format);
     if (menu_data) backend_.DrawMenu(list, menu_data, target_format);
   }
@@ -1597,6 +1599,10 @@ class Renderer {
     const double kHitchMs = hitch_lock > 0 ? std::max(kHitchBaseMs, 1500.0 / hitch_lock) : kHitchBaseMs;
     double interval = last_present_.time_since_epoch().count() ? ms(present_end - last_present_) : 0;
     last_present_ = present_end;
+    if (hud::Mode() && backend_ok_) {
+      const auto st = backend_.LastStats();
+      hud::OnFrame(interval, ms(record_end - record_start), st.textures, st.pipelines_created, st.draws);
+    }
     if (REXCVAR_GET(gtav_native_frame_log) && backend_ok_) {
       static FILE* frame_log = [] {
         std::error_code ec;

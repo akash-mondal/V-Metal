@@ -142,7 +142,7 @@ index 803dbdc..b15a280 100644
          capabilities.preferHDR = description.dedicatedVideoMemory > (512 * 1024 * 1024);
          capabilities.samplerMirrorClampToEdge = true;
 diff --git a/plume_metal.cpp b/plume_metal.cpp
-index 2f9ab2a..1aec31e 100644
+index 2f9ab2a..cdb49e5 100644
 --- a/plume_metal.cpp
 +++ b/plume_metal.cpp
 @@ -9,12 +9,14 @@
@@ -501,7 +501,18 @@ index 2f9ab2a..1aec31e 100644
      // MetalCommandList
  
      MetalCommandList::MetalCommandList(const MetalCommandQueue *queue) {
-@@ -2500,6 +2668,10 @@ namespace plume {
+@@ -2301,6 +2469,10 @@ namespace plume {
+     }
+ 
+     void MetalCommandList::commit() {
++        {
++            std::lock_guard lock(device->resourcesMutex);
++            device->flushRetiredResources();
++        }
+         mtl->commit();
+         mtl->release();
+         mtl = nullptr;
+@@ -2500,6 +2672,10 @@ namespace plume {
          assert(activeGraphicsPipelineLayout != nullptr);
  
          MetalAutoreleasePool releasePool;
@@ -512,7 +523,7 @@ index 2f9ab2a..1aec31e 100644
          checkActiveRenderEncoder();
          checkForUpdatesInGraphicsState();
  
-@@ -2510,6 +2682,9 @@ namespace plume {
+@@ -2510,6 +2686,9 @@ namespace plume {
          assert(activeGraphicsPipelineLayout != nullptr);
  
          MetalAutoreleasePool releasePool;
@@ -522,7 +533,7 @@ index 2f9ab2a..1aec31e 100644
          checkActiveRenderEncoder();
          checkForUpdatesInGraphicsState();
  
-@@ -2773,6 +2948,21 @@ namespace plume {
+@@ -2773,6 +2952,21 @@ namespace plume {
          activeRenderEncoder->setDepthBias(0.0f, 0.0f, 0.0f);
      }
  
@@ -544,7 +555,7 @@ index 2f9ab2a..1aec31e 100644
      void MetalCommandList::handlePendingClears() {
          if (!pendingClears.active) {
              return;
-@@ -2867,8 +3057,7 @@ namespace plume {
+@@ -2867,8 +3061,7 @@ namespace plume {
          activeRenderEncoder->popDebugGroup();
  
          // Restore previous state if we had one
@@ -554,7 +565,7 @@ index 2f9ab2a..1aec31e 100644
      }
  
      void MetalCommandList::clearDepthStencil(const bool clearDepth, const bool clearStencil, const float depthValue, const uint32_t stencilValue, const RenderRect *clearRects, const uint32_t clearRectsCount) {
-@@ -2960,14 +3149,16 @@ namespace plume {
+@@ -2960,14 +3153,16 @@ namespace plume {
                  clearDepths[j] = depthValue;
              }
              activeRenderEncoder->setFragmentBytes(clearDepths, alignUp(sizeof(float) * rectCount), 0);
@@ -573,7 +584,7 @@ index 2f9ab2a..1aec31e 100644
          }
      }
  
-@@ -3238,7 +3429,47 @@ namespace plume {
+@@ -3238,7 +3433,47 @@ namespace plume {
  
      void MetalCommandList::resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) {
          assert(queryPool != nullptr);
@@ -622,7 +633,7 @@ index 2f9ab2a..1aec31e 100644
      }
  
      void MetalCommandList::writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) {
-@@ -3416,7 +3647,13 @@ namespace plume {
+@@ -3416,7 +3651,13 @@ namespace plume {
                  renderDescriptor->setSamplePositions(targetFramebuffer->samplePositions, targetFramebuffer->sampleCount);
              }
  
@@ -636,7 +647,7 @@ index 2f9ab2a..1aec31e 100644
              activeRenderEncoder->setLabel(MTLSTR("Graphics Render Encoder"));
  
              barrierWait(MetalBarrierStage::GRAPHICS, activeRenderEncoder);
-@@ -3729,17 +3966,25 @@ namespace plume {
+@@ -3729,17 +3970,25 @@ namespace plume {
  
          // Create a new command buffer to encode the wait semaphores into
          MetalAutoreleasePool releasePool;
@@ -670,7 +681,7 @@ index 2f9ab2a..1aec31e 100644
          // Commit all command lists except the last one
  
          for (uint32_t i = 0; i < commandListCount - 1; i++) {
-@@ -3887,7 +4132,6 @@ namespace plume {
+@@ -3887,7 +4136,6 @@ namespace plume {
          capabilities.uma = mtl->hasUnifiedMemory();
          capabilities.gpuUploadHeap = capabilities.uma;
          capabilities.queryPools = timestampCounterSet != nullptr;
@@ -678,7 +689,7 @@ index 2f9ab2a..1aec31e 100644
          capabilities.samplerMirrorClampToEdge = true;
  
  #if PLUME_IOS
-@@ -4001,6 +4245,10 @@ namespace plume {
+@@ -4001,6 +4249,10 @@ namespace plume {
          return std::make_unique<MetalFramebuffer>(this, desc);
      }
  
@@ -689,19 +700,19 @@ index 2f9ab2a..1aec31e 100644
      std::unique_ptr<RenderQueryPool> MetalDevice::createQueryPool(uint32_t queryCount) {
          return std::make_unique<MetalQueryPool>(this, queryCount);
      }
-@@ -4223,8 +4471,11 @@ namespace plume {
+@@ -4222,9 +4474,10 @@ namespace plume {
+             std::lock_guard lock(resourcesMutex);
              if (residencySet != nullptr) {
                  residencySet->addAllocation(resource);
-                 residencySet->commit();
-+                for (MTL::Resource *retired : retiredResources) retired->release();  // (that commit covered them)
-+                retiredResources.clear();
+-                residencySet->commit();
++                residencyAdded = true;
              }
              if (addressable) {
 +                gpuAddressableIndex[resource] = gpuAddressableResources.size();
                  gpuAddressableResources.push_back(resource);
              }
          }
-@@ -4238,14 +4489,51 @@ namespace plume {
+@@ -4238,14 +4491,52 @@ namespace plume {
                  residencySet->commit();
              }
              if (addressable) {
@@ -717,11 +728,11 @@ index 2f9ab2a..1aec31e 100644
 +                        gpuAddressableIndex[gpuAddressableResources[at]] = at;
 +                    }
 +                    gpuAddressableResources.pop_back();
-                 }
-             }
-         }
-     }
- 
++                }
++            }
++        }
++    }
++
 +    // Takes over the caller's reference: released once the set without it is committed.
 +    void MetalDevice::retireResource(MTL::Resource *resource, bool addressable) {
 +        if (residencySet == nullptr) {
@@ -740,15 +751,16 @@ index 2f9ab2a..1aec31e 100644
 +                if (at + 1 != gpuAddressableResources.size()) {
 +                    gpuAddressableResources[at] = gpuAddressableResources.back();
 +                    gpuAddressableIndex[gpuAddressableResources[at]] = at;
-+                }
+                 }
 +                gpuAddressableResources.pop_back();
-+            }
-+        }
-+    }
-+
+             }
+         }
+     }
+ 
 +    void MetalDevice::flushRetiredResources() {
-+        if (retiredResources.empty() || residencySet == nullptr) return;
++        if ((retiredResources.empty() && !residencyAdded) || residencySet == nullptr) return;
 +        residencySet->commit();
++        residencyAdded = false;
 +        for (MTL::Resource *retired : retiredResources) retired->release();
 +        retiredResources.clear();
 +    }
@@ -757,7 +769,7 @@ index 2f9ab2a..1aec31e 100644
  
      MetalInterface::MetalInterface() {
 diff --git a/plume_metal.h b/plume_metal.h
-index 59ae129..ed6a18c 100644
+index 59ae129..cb9c57d 100644
 --- a/plume_metal.h
 +++ b/plume_metal.h
 @@ -203,6 +203,7 @@ namespace plume {
@@ -841,7 +853,7 @@ index 59ae129..ed6a18c 100644
          ~MetalShader() override;
          virtual void setName(const std::string &name) override;
          MTL::Function* createFunction(const RenderSpecConstant *specConstants, uint32_t specConstantsCount) const;
-@@ -723,8 +753,15 @@ namespace plume {
+@@ -723,8 +753,18 @@ namespace plume {
  
          // Resource residency management
          std::vector<MTL::Resource*> gpuAddressableResources;
@@ -849,15 +861,18 @@ index 59ae129..ed6a18c 100644
          MTL::ResidencySet* residencySet = nullptr;
          std::mutex resourcesMutex;
 +        // Destroyed resources: out of the residency set at once, but committed (and released) in one
-+        // go at the next addResource or submit instead of one commit each (hundreds a frame when the
++        // go at the next submit instead of one commit each (hundreds a frame when the
 +        // texture cache trims itself: a 10-20 ms stall).
 +        std::vector<MTL::Resource*> retiredResources;
++        // New resources: added to the set at once, committed at the next submit (a commit for each
++        // was a driver call per streamed buffer or texture on the render thread).
++        bool residencyAdded = false;
 +        void retireResource(MTL::Resource *resource, bool addressable = false);
 +        void flushRetiredResources();  // resourcesMutex held
  
          // Counter sets for query pools
          MTL::CounterSet* timestampCounterSet = nullptr;
-@@ -747,6 +784,7 @@ namespace plume {
+@@ -747,6 +787,7 @@ namespace plume {
          std::unique_ptr<RenderCommandSemaphore> createCommandSemaphore() override;
          std::unique_ptr<RenderFramebuffer> createFramebuffer(const RenderFramebufferDesc &desc) override;
          std::unique_ptr<RenderQueryPool> createQueryPool(uint32_t queryCount) override;

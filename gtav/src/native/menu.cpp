@@ -7,6 +7,7 @@
 #include "shader_compiler.h"
 
 #include "paths.h"
+#include "hud.h"
 
 #include <imgui.h>
 #include <rex/cvar.h>
@@ -69,6 +70,8 @@ constexpr const char* kSettings[] = {
     "gtav_vehicle_30fps",
     "gtav_native_vsync",
     "gtav_native_fps",
+    "gtav_native_hud",
+    "gtav_native_hud_corner",
     "gtav_native_tile_penumbra_all",
     "gtav_native_async_pipelines",
     "gpu_skip_rendering_lag_ms",
@@ -441,6 +444,26 @@ void Build(uint32_t fps, double frame_ms) {
           "On: vehicles run at 30 fps, on foot the limit above applies.");
     check("VSync", "gtav_native_vsync", "Wait for the display refresh: no tearing, fps capped at the refresh rate.");
     check("FPS counter", "gtav_native_fps", "Frames per second in the top-left corner.");
+    {
+      int mode = hud::Mode();
+      const char* modes[] = {"Off", "Compact", "Full"};
+      if (ImGui::Combo(wide("Performance HUD", 160.0f), &mode, modes, 3)) {
+        rex::cvar::SetFlagByName("gtav_native_hud", std::to_string(mode));
+        changed = true;
+      }
+      if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Compact: fps, CPU, GPU, heat and battery on one line.\n"
+                          "Full: also frame times and hitches, render thread, memory, caches and streaming.\n"
+                          "Updated once a second.");
+      if (mode) {
+        int corner = std::clamp(std::atoi(rex::cvar::GetFlagByName("gtav_native_hud_corner").c_str()), 0, 3);
+        const char* corners[] = {"Top left", "Top right", "Bottom right", "Bottom left"};
+        if (ImGui::Combo(wide("HUD position", 160.0f), &corner, corners, 4)) {
+          rex::cvar::SetFlagByName("gtav_native_hud_corner", std::to_string(corner));
+          changed = true;
+        }
+      }
+    }
   };
   auto accuracy = [&] {
     check("Per-pixel sun shadows", "gtav_native_tile_penumbra_all",
@@ -746,7 +769,7 @@ ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms, uint32_
     }
     if (now < g_notice_until) notice = g_notice;
   }
-  if (!g_open && !touch_overlay && !pending_shaders && notice.empty()) return nullptr;
+  if (!g_open && !touch_overlay && !pending_shaders && notice.empty() && !hud::Mode()) return nullptr;
   EnsureContext(h);
   ImGuiContext* previous = ImGui::GetCurrentContext();
   ImGui::SetCurrentContext(g_context);
@@ -771,6 +794,7 @@ ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms, uint32_
     io.Fonts->GetTexDataAsRGBA32(&pixels, &fw, &fh);
   }
   ImGui::NewFrame();
+  hud::Draw(ImGui::GetBackgroundDrawList(), float(w), float(h), g_scale, touch_overlay);
   if (g_open) Build(fps, frame_ms);
   if (touch_overlay) touch::Draw(ImGui::GetForegroundDrawList(), float(w), float(h));
   if (!notice.empty()) {

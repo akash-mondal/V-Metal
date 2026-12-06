@@ -215,6 +215,7 @@ Everything is in the in-game settings menu (F1, or Esc / RB+Back on a controller
 | `gtav_native_hdr` | off | Auto HDR |
 | `gtav_native_metalfx_framegen` | off | MetalFX frame generation |
 | `gtav_fps_limit` | 0 | Frame-rate lock (0 = uncapped) |
+| `gtav_native_hud` | off | Performance HUD: 1 compact, 2 full (fps and hitches, CPU, GPU, heat, battery, memory, caches, streaming) |
 | `gtav_vehicle_30fps` | on | Keep vehicles out of the handling speed-up band |
 | `gtav_lod_scale` | 1.0 | Level-of-detail distance |
 | `gtav_shadow_cascade_scale` | 1.0 | Reach of the sun's sharp shadow cascades |

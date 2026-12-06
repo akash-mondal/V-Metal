@@ -5,6 +5,7 @@
 #include "capture.h"
 #include "deferred_list.h"
 #include "frame.h"
+#include "hud.h"
 #include "textures.h"
 #include "shaders.h"
 #include "write_watch.h"
@@ -420,7 +421,10 @@ REXCVAR_DEFINE_BOOL(gtav_native_compute_resolves, false, "GTAV",
 // 42.5 | 42.2, 38.8 | 39.4, 33.5 | 34.3, 31.7 | 32.8, 31.2 | 31.8 fps (GPU 27.5 | 26.6, 30.0 | 28.9,
 // 30.0 | 29.4 ms in the last three): on there. Linux (NVIDIA): 46 fewer passes a frame, fps and
 // record time within the noise (30.8 | 29.4, 26.1 | 23.6, 30.5 | 34.0, 33.2 | 31.2): left off.
-#define GTAV_COPY_RESOLVES_DEFAULT false
+// Apple (M5, 12-06, the phone's settings on a fixed flight, 2 runs each): GPU frame 15.85 -> 14.5 ms
+// (-8.5%), the bloom/exposure chain's small resolves gone from the pass list; brightness and the
+// picture the same in a live A/B: on.
+#define GTAV_COPY_RESOLVES_DEFAULT true
 REXCVAR_DEFINE_BOOL(gtav_native_copy_resolves, GTAV_COPY_RESOLVES_DEFAULT, "GTAV",
                     "Native renderer: a colour resolve between two textures of the same host format is an image "
                     "copy instead of a render pass with one draw (live)");
@@ -4808,6 +4812,7 @@ struct Backend::Impl {
         refused_logged = refused;
       }
     }
+    hud::SetCaches(total, budget, buffer_bytes, uint64_t(std::max(0, buffer_mb)) << 20, textures_evicted);
     if (total <= budget) return;
     std::vector<std::pair<uint64_t, uint64_t>> idle;  // used_frame, key
     for (const auto& [key, t] : textures)
