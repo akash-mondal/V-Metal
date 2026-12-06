@@ -6,6 +6,7 @@
 // the first draws of guest frame N (used to verify layouts before the draw path relies on them).
 
 #include "capture.h"
+#include "hud.h"
 
 #include "d3d_map.h"
 #include "frame.h"
@@ -76,6 +77,17 @@ REXCVAR_DECLARE(std::string, gtav_native);
 REXCVAR_DEFINE_BOOL(gtav_native_sample_memo, true, "GTAV",
                     "Native renderer: a buffer's change fingerprint taken once a frame (reused while no write "
                     "reached it)");
+// Off: measured 12-06 in the tank scene, 4.28 against 4.32 ms a frame on the game's render thread
+// (no gain: the per-page loops are not what that thread spends its time on).
+REXCVAR_DEFINE_BOOL(gtav_native_use_memo, false, "GTAV",
+                    "Draw capture: a repeat draw of a buffer in the same frame skips the draw guard's per-page "
+                    "bookkeeping while no write notification ran since (live)");
+REXCVAR_DEFINE_BOOL(gtav_native_sample_memo_early, true, "GTAV",
+                    "Draw capture: reuse a buffer's fingerprint within a frame before its pages are "
+                    "write-protected (with --gtav_native_draw_guard_defer they are at the frame's swap; live)");
+REXCVAR_DEFINE_BOOL(gtav_native_sample_memo_frames, true, "GTAV",
+                    "Draw capture: with the draw guard, a buffer's sample is kept across frames (16 at most) "
+                    "while no write reached its pages");
 REXCVAR_DEFINE_BOOL(gtav_native_sample_memo_unguarded, true, "GTAV",
                     "Native renderer: the per-frame buffer fingerprint memo without draw_guard too (iPhone): "
                     "within one frame");
@@ -1025,25 +1037,94 @@ static uint64_t g_copy_bytes[3][2];
 // across the G-buffer and the shadow cascades): reused while no write fault reached its pages
 // (draw_guard protects them from its first draw on). Its 16 cache misses were ~20% of the game's
 // render thread.
+// With draw_guard the sample also holds across frames while the pages' write epochs stand (the
+// draw's pages are protected before it is taken, and a write or an early release moves the epochs):
+// most meshes are never rewritten, and sampling them once a frame was still 14% of that thread in
+// a busy street (12-06). Taken again every kSampleFrames all the same, so a write that reached the
+// memory without a fault could only keep a stale sample that long.
 // Without draw_guard (the iPhone) the memo still holds within a frame: a buffer rewritten between
 // two of its draws then fails the later draw's torn check (ValidateBuffer), which keeps the old copy
 // for that frame, the same as a rewrite after the draw. (--gtav_native_sample_memo_unguarded)
-static uint32_t SampleOnce(uint32_t physical, uint32_t size) {
+static std::atomic<uint64_t> g_sample_reads{0};  // CaptureSample calls from SampleOnce (the A/B log)
+#if defined(__APPLE__)
+static std::atomic<mach_port_t> g_game_render_thread{0};
+#endif
+uint64_t SampleReads() { return g_sample_reads.load(std::memory_order_relaxed); }
+// Why SampleOnce read the buffer: 0 reused, 1 another buffer in its slot, 2 not write-protected
+// (now or when it was taken), 3 written since, 4 too old, 5 below the tracked range.
+static std::atomic<uint64_t> g_sample_why[6];
+void SampleReasons(uint64_t out[6]) {
+  for (int i = 0; i < 6; i++) out[i] = g_sample_why[i].exchange(0, std::memory_order_relaxed);
+}
+double GameRenderThreadCpuMs() {
+#if defined(__APPLE__)
+  const mach_port_t t = g_game_render_thread.load(std::memory_order_relaxed);
+  thread_basic_info_data_t info;
+  mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+  if (!t || thread_info(t, THREAD_BASIC_INFO, thread_info_t(&info), &count) != KERN_SUCCESS) return 0;
+  return (info.user_time.seconds + info.system_time.seconds) * 1000.0 +
+         (info.user_time.microseconds + info.system_time.microseconds) / 1000.0;
+#else
+  return 0;
+#endif
+}
+
+// Also the buffer's draw_guard::Use (write-protected until the renderer has read it). `generation`:
+// draw_guard::Generation() read before the draw's first buffer. A repeat draw of the buffer in the
+// same frame with the generation unmoved skips the Use and the two per-page checks (meshes are
+// drawn 3-5 times a frame; the three loops over a 256 KB buffer's 64 pages were per draw).
+static uint32_t SampleOnce(uint32_t physical, uint32_t size, uint64_t generation) {
   const uint8_t* p = REX_KERNEL_MEMORY()->TranslatePhysical(physical);
   const bool guarded = draw_guard::Enabled();
+  const uint64_t frame = g_frame.load(std::memory_order_relaxed);
   if (!REXCVAR_GET(gtav_native_sample_memo) || (!guarded && !REXCVAR_GET(gtav_native_sample_memo_unguarded)) ||
-      size > (2u << 20))
+      size > (2u << 20)) {
+    if (guarded) draw_guard::Use(physical, size, frame);
     return CaptureSample(p, size);
+  }
   struct Entry {
     uint32_t physical = 0, size = 0, sample = 0;
     uint64_t frame = ~0ull, epochs = 0;
+    bool tracked = false;
+    uint64_t used_frame = ~0ull, used_generation = 0;  // the last Use: its frame, the generation before it
   };
-  static thread_local std::vector<Entry> memo(4096);
-  const uint64_t frame = g_frame.load(std::memory_order_relaxed);
-  Entry& e = memo[((physical >> 4) ^ (size * 2654435761u)) & 4095];
+  // 32768 slots: with 4096 a busy street's ~3000 buffers evicted each other, a third of all reads.
+  static thread_local std::vector<Entry> memo(32768);
+  Entry& e = memo[(((physical >> 4) * 2654435761u) ^ (size * 40503u)) >> 17];  // (the top 15 bits)
+  const bool early = REXCVAR_GET(gtav_native_sample_memo_early);
+  if (guarded) {
+    if (early && REXCVAR_GET(gtav_native_use_memo) && e.physical == physical && e.size == size &&
+        e.used_frame == frame && e.used_generation == generation) {
+      g_sample_why[0].fetch_add(1, std::memory_order_relaxed);
+      return e.sample;
+    }
+    draw_guard::Use(physical, size, frame);
+  }
   const uint64_t epochs = guarded ? draw_guard::WriteEpochs(physical, size) : 0;
-  if (e.physical == physical && e.size == size && e.frame == frame && e.epochs == epochs) return e.sample;
-  e = {physical, size, CaptureSample(p, size), frame, epochs};
+  constexpr uint64_t kSampleFrames = 16;
+  // With the guard a sample stands only for memory that is protected (and was when it was taken):
+  // a frame's own pages are protected at its swap, so a mesh's first frame samples it at each draw
+  // and the later frames reuse that; the game's dynamic buffers are sampled at each draw.
+  const bool tracked = !guarded || draw_guard::Protected(physical, size);
+  const bool across = guarded && REXCVAR_GET(gtav_native_sample_memo_frames);
+  // Within a frame the sample is reused before the pages are protected too (they are from the
+  // frame's swap on): the game does not rewrite a range an unfenced draw of the frame still reads
+  // (the real GPU reads it later as well), and past a fence the pages are protected at once, so
+  // the write moves the epochs. That reuse is what the iPhone ran without the guard. Across frames
+  // only memory that was protected both times.
+  if (e.physical == physical && e.size == size && e.epochs == epochs &&
+      ((e.frame == frame && (early || (tracked && e.tracked))) ||
+       (across && tracked && e.tracked && frame - e.frame < kSampleFrames))) {
+    g_sample_why[0].fetch_add(1, std::memory_order_relaxed);
+    e.used_frame = frame, e.used_generation = generation;
+    return e.sample;
+  }
+  g_sample_why[e.physical != physical || e.size != size ? 1
+               : physical < 0x01000000 ? 5
+               : !tracked || !e.tracked ? 2
+               : e.epochs != epochs ? 3 : 4].fetch_add(1, std::memory_order_relaxed);
+  g_sample_reads.fetch_add(1, std::memory_order_relaxed);
+  e = {physical, size, CaptureSample(p, size), frame, epochs, tracked, frame, generation};
   return e.sample;
 }
 
@@ -1176,16 +1257,20 @@ static DrawCommand* RecordDraw(uint32_t device, bool indexed, uint32_t primitive
       d.streams[s].endian = word1 & 3;
       d.streams[s].offset = g_bound.streams[s][1];
       d.streams[s].stride = g_bound.streams[s][2];
-      d.streams[s].sample = SampleOnce(d.streams[s].address, d.streams[s].size);
     }
   }
-  if (d.indexed && d.index_address && !d.inline_index_size) d.index_sample = SampleOnce(d.index_address, d.index_size);
-  if (draw_guard::Enabled()) {  // write-protected until the renderer has read them
-    const uint64_t frame = g_frame.load(std::memory_order_relaxed);
-    for (const auto& sb : d.streams)
-      if (sb.address && sb.size) draw_guard::Use(sb.address, sb.size, frame);
-    if (d.indexed && d.index_address && !d.inline_index_size) draw_guard::Use(d.index_address, d.index_size, frame);
-  }
+#if defined(__APPLE__)
+  if (!g_game_render_thread.load(std::memory_order_relaxed)) g_game_render_thread.store(mach_thread_self());
+#endif
+  // Each buffer: write-protected until the renderer has read it (draw_guard::Use), then its
+  // fingerprint (after the Use: one kept across frames stands for memory that was protected when
+  // it was taken).
+  const uint64_t generation = draw_guard::Generation();
+  for (uint32_t s = 0; s < kStreamCount; s++)
+    if (d.streams[s].address)
+      d.streams[s].sample = SampleOnce(d.streams[s].address, d.streams[s].size, generation);
+  if (d.indexed && d.index_address && !d.inline_index_size)
+    d.index_sample = SampleOnce(d.index_address, d.index_size, generation);
   for (int i = 0; i < 4; i++) d.render_targets[i] = be32(dev + d3d::kDevRenderTargets + 4 * i);
   d.depth_stencil = be32(dev + d3d::kDevDepthStencil);
   if (REXCVAR_GET(gtav_native_check_draw_data))

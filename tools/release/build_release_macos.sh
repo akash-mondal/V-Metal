@@ -7,7 +7,7 @@
 #   LLVM_DIR      unpacked LLVM-19.1.7-macOS-ARM64 (official release)
 #   LICENSES_DIR  LLVM.txt and DirectXShaderCompiler.txt
 # Needs Xcode (clang, the macOS SDK), CMake, Ninja, Python 3. The SDK tree must be v0.10.0 +
-# rexglue-sdk-gtav.patch, XenosRecomp + xenosrecomp-gtav.patch, plume + plume-gtav.patch.
+# rexglue-sdk-gtav.patch (and its thirdparty/FFmpeg + ffmpeg-gtav.patch), XenosRecomp + xenosrecomp-gtav.patch, plume + plume-gtav.patch.
 set -eu
 OUT=$1 LLVM=$2 LIC=$3; shift 3
 R=$(cd "$(dirname "$0")/../.." && pwd)

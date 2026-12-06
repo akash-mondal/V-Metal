@@ -2,6 +2,7 @@
 
 #include <TargetConditionals.h>
 #include "touch_controls.h"
+#include "hud.h"
 #include "controls.h"
 #include "../bug_report.h"
 #include "shader_compiler.h"
@@ -107,7 +108,7 @@ std::filesystem::path SettingsPath() { return ExeDir() / "gtav_settings.ini"; }
 
 // Written into gtav_settings.ini; a file from an older version gets that version's corrections
 // once when it is loaded (LoadSettings).
-constexpr int kSettingsVersion = 3;
+constexpr int kSettingsVersion = 4;
 
 void SaveSettings() {
   std::ofstream out(SettingsPath());
@@ -506,8 +507,7 @@ void Build(uint32_t fps, double frame_ms) {
       }
       if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Extra threads that turn each frame into GPU commands next to the renderer's own.\n"
-                          "More fps where the renderer limits the frame rate (many draws, fast CPU);\n"
-                          "none, or slightly less, where the game itself is the limit (phones).");
+                          "Fewer hitches in busy scenes. Mac and iPhone: 1 (the default) is all Metal uses.");
     }
   };
   auto textures = [&] {
@@ -739,6 +739,14 @@ void LoadSettings() {
       rex::cvar::SetFlagByName("gtav_native_metalfx_aa", "10");
       rex::cvar::SetFlagByName("gtav_native_upscaler", "2");
       REXLOG_INFO("[native] settings from before version 3: Snapdragon GSR 2 upscaling");
+    }
+#endif
+#ifdef __APPLE__
+    // Version 4 (12-06): one record worker is the Apple default (#7). Saved files from before had
+    // the old default, 0, written out with everything else.
+    if (version < 4 && rex::cvar::GetFlagByName("gtav_native_record_workers") == "0") {
+      rex::cvar::SetFlagByName("gtav_native_record_workers", "1");
+      REXLOG_INFO("[native] settings from before version 4: one record worker");
     }
 #endif
     if (version < kSettingsVersion) {

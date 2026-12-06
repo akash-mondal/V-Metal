@@ -16,6 +16,7 @@
 #include "shader_compiler.h"
 
 #include "menu.h"
+#include "hud.h"
 #include "native_blit_shaders.h"
 #include "metal_shaders.h"
 #include "metalfx.h"
@@ -126,7 +127,16 @@ REXCVAR_DEFINE_BOOL(gtav_native_slot_memo, true, "GTAV",
                     "Native renderer: reuse texture-slot descriptors within a frame (slot and fetch-block memos)");
 REXCVAR_DEFINE_BOOL(gtav_native_const_reuse, true, "GTAV",
                     "Native renderer: reuse the previous draw's shared constant block and skip unchanged push constants");
-REXCVAR_DEFINE_INT32(gtav_native_record_workers, 0, "GTAV",
+// Apple (12-06): one worker (Metal records the frame as one chunk: plume Metal cannot cut it, so
+// more workers add nothing). M5 with the iPhone's settings, 3 runs each: record 3.45 -> 2.95 ms,
+// p99 frame 35.4 -> 34.9 ms, process CPU +2%, energy no higher. The iPhone's late-session hitches
+// were record-thread overruns (40-117 ms at 3,500-4,400 draws, the back half 6-8 ms of it) (#7).
+#ifdef __APPLE__
+#define GTAV_RECORD_WORKERS_DEFAULT 1
+#else
+#define GTAV_RECORD_WORKERS_DEFAULT 0
+#endif
+REXCVAR_DEFINE_INT32(gtav_native_record_workers, GTAV_RECORD_WORKERS_DEFAULT, "GTAV",
                      "Native renderer: threads that finish the frame's draws (constants, vertex data, binds, the "
                      "Vulkan calls) behind the render thread, which only prepares them (targets, textures, "
                      "pipelines). 0: the render thread does both. Live");
@@ -537,6 +547,37 @@ bool ReticleBox(const FramePacket& f, const DrawCommand& d, float box[4]) {
   if (!(x0 >= 608.0f && x1 <= 672.0f && y0 >= 328.0f && y1 <= 392.0f)) return false;
   box[0] = x0, box[1] = y0, box[2] = x1, box[3] = y1;
   return true;
+}
+
+// GTAV_SF_LOG: each Scaleform draw's movie matrix (c216-c217: twips to pixels / 20) and the box it
+// covers, once per distinct (pixel shader, scales) every 60 frames.
+void ScaleformLog(const FramePacket& f, const DrawCommand& d, const RenderViewport& vp) {
+  if (!d.is_inline || !d.element_count || d.elements[0].offset) return;
+  const uint32_t type = d.elements[0].type, stride = d.streams[0].stride;
+  if ((type != 0x2C2359 && type != 0x2C23A5) || stride < 8 || d.inline_size / stride == 0) return;
+  const uint8_t *g = f.At(d.inline_vertices), *c = f.At(d.vs_consts);
+  auto m = [&](int r, int k) { return std::bit_cast<float>(be32(c + r * 16 + 4 * k)); };
+  const float a = m(216, 0), b = m(216, 1), tx = m(216, 3), cc = m(217, 0), dd = m(217, 1), ty = m(217, 3);
+  float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+  for (uint32_t v = 0, n = d.inline_size / stride; v < n; v++, g += stride) {
+    float x, y;
+    if (type == 0x2C2359) {
+      x = float(int16_t(g[0] << 8 | g[1])), y = float(int16_t(g[2] << 8 | g[3]));
+    } else {
+      x = std::bit_cast<float>(be32(g)), y = std::bit_cast<float>(be32(g + 4));
+    }
+    const float sx = (a * x + b * y + tx) * 0.05f, sy = (cc * x + dd * y + ty) * 0.05f;
+    x0 = std::min(x0, sx), y0 = std::min(y0, sy), x1 = std::max(x1, sx), y1 = std::max(y1, sy);
+  }
+  static std::unordered_map<uint64_t, uint64_t> seen;
+  const uint64_t key = d.ps_hash ^ d.vs_hash ^ (uint64_t(int(a * 1000)) << 20) ^ (uint64_t(int(dd * 1000)) << 40) ^
+                      (uint64_t(int(x0) & 0xFFF) << 8) ^ (uint64_t(int(y0) & 0xFFF) << 32) ^ (uint64_t(d.inline_size) << 48);
+  uint64_t& last = seen[key];
+  if (last && f.index - last < 60) return;
+  last = f.index;
+  REXLOG_INFO("[sf] frame {} prim {} n {} vs {:08X} ps {:016X} a {:.4f} b {:.4f} c {:.4f} d {:.4f} t {:.1f},{:.1f} box {:.0f},{:.0f}-{:.0f},{:.0f} "
+              "vp {:.0f},{:.0f} {:.0f}x{:.0f}",
+              f.index, d.primitive, d.inline_size / stride, uint32_t(d.vs_hash >> 32), d.ps_hash, a, b, cc, dd, tx * 0.05f, ty * 0.05f, x0, y0, x1, y1, vp.x, vp.y, vp.width, vp.height);
 }
 
 // Byte-swaps `words` units of W bytes per vertex (guest stream -> host stream).
@@ -1901,6 +1942,9 @@ struct CachedTexture {
   uint64_t bytes = 0;  // decoded size: small textures are rechecked every frame
   uint64_t sampled_hash = 0;  // HashGuestTexture(sampled) at the last full check
   uint64_t sample_frame = ~0ull;  // frame of the last sampled check
+  // Rewritten in small pieces the sampled hash cannot see (the font glyph cache, 1024x1024 k_8:
+  // a few new glyphs at a time): a full hash every frame it is used instead (#8).
+  bool sparse_writes = false;
   uint64_t used_frame = 0;  // last frame a draw bound it (EvictTextures)
   // Write watch (write_watch.h): unchanged since the last full check while its pages are clean.
   WatchState watch;
@@ -5640,7 +5684,8 @@ struct Backend::Impl {
     // Large textures: the sampled check every N frames (iPhone: each check faults ~20 cold pages of
     // guest memory back in, 15-17 ms a frame in the open world).
     if (const uint64_t every = uint64_t(std::max(1, REXCVAR_GET(gtav_native_texture_sample_frames)));
-        every > 1 && t.texture && t.bytes > kSmallTexture && t.sample_frame != ~0ull && frame - t.sample_frame < every)
+        every > 1 && t.texture && t.bytes > kSmallTexture && !t.sparse_writes && t.sample_frame != ~0ull &&
+        frame - t.sample_frame < every)
       return t.descriptor;
     const bool watching = write_watch::Enabled() && !REXCVAR_GET(gtav_native_exact_cache);
     // Watched copies still get a full check every 64 frames: writes the watch cannot see (the
@@ -5655,7 +5700,7 @@ struct Backend::Impl {
       t.checked_frame = frame;
       return t.descriptor;
     }
-    if (t.texture && t.bytes > kSmallTexture &&
+    if (t.texture && t.bytes > kSmallTexture && !t.sparse_writes &&
         frame - t.checked_frame < uint64_t(std::max(1, REXCVAR_GET(gtav_native_texture_recheck_frames))) &&
         !REXCVAR_GET(gtav_native_exact_cache)) {
       ScopedMs st{tprof.sampled_ms, prof.on ? 8.0 : 0.0};
@@ -5695,6 +5740,14 @@ struct Backend::Impl {
       std::memcpy(prehash_next.back().words, words, 24);
     }
     t.full_frame = frame;
+    // Changed while the sampled hash stayed the same: the sampled checks would show stale texels
+    // for up to gtav_native_texture_recheck_frames (half-drawn subtitles for a second).
+    if (t.texture && t.bytes > kSmallTexture && raw != t.raw_hash && t.pre_sampled == t.sampled_hash &&
+        !t.sparse_writes) {
+      t.sparse_writes = true;
+      REXLOG_INFO("[native] texture {:08X} ({} KB) is rewritten in small pieces: a full check every frame",
+                  base & 0x1FFFFFFF, t.bytes >> 10);
+    }
     t.sampled_hash = t.pre_sampled;
     t.sample_frame = frame;
     if (t.texture && raw && raw == t.raw_hash) {
@@ -7927,6 +7980,8 @@ struct Backend::Impl {
         rec.reticle = true;
       }
     }
+    static const bool sf_log = std::getenv("GTAV_SF_LOG") != nullptr;  // (diagnostic: Scaleform matrices)
+    if (sf_log) ScaleformLog(f, d, vp);
     // Widescreen: the minimap's Scaleform frame keeps a 16:9 stage, so at another aspect ratio it is
     // 16:9 / aspect times as wide as at 16:9, from its left; the radar map composite (ps BDD15BDA)
     // is not (it spilled past the frame on a wider screen, left a gap on a 16:10 one). The map is
@@ -10346,7 +10401,16 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
       if (draw_guard::Enabled()) {
         const auto g = draw_guard::TakeStats();
         REXLOG_INFO("[native]   draw guard: {} write faults, {} pages saved ({} dropped, {} held), {} reads from "
-                    "saved pages, {} protect calls", g.faults, g.saved, g.dropped, g.held, g.views, g.armed_runs);
+                    "saved pages, {} protect calls, {} pages released early",
+                    g.faults, g.saved, g.dropped, g.held, g.views, g.armed_runs, g.released);
+        REXLOG_INFO("[native]   guard faults by frames since the page's last draw: same {} 1: {} 2: {} 3-8: {} 9+: {} "
+                    "never {}; with no page armed there {}",
+                    g.age[0], g.age[1], g.age[2], g.age[3], g.age[4], g.age[5], g.unarmed);
+        uint64_t why[6];
+        SampleReasons(why);
+        REXLOG_INFO("[native]   buffer fingerprints: {} reused, read again: {} another buffer in the slot, {} not "
+                    "protected, {} written since, {} too old, {} below the guard's range",
+                    why[0], why[1], why[2], why[3], why[4], why[5]);
       }
       if (const uint64_t torn = s.torn_kept.exchange(0, std::memory_order_relaxed))
         REXLOG_INFO("[native]   torn buffers kept: {} (rewritten in place after their draw was issued)", torn);

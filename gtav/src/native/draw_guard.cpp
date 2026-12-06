@@ -12,20 +12,36 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
+
+#include <rex/thread/mutex.h>
 
 #include <TargetConditionals.h>
-// Not on the iPhone (12-04): with it the game's pause menu crashed there now and then (a half-built
-// Scaleform object; the Mac never did), and the menu opened every time without it; fence copies
-// keep the queued draws' data there instead.
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-#define GTAV_DRAW_GUARD_DEFAULT false
-#else
+// The iPhone too (12-06, #7): without it the phone copied 2-4 MB of queued draw data a frame (fence
+// copies; M5 in the iPhone's configuration: record 11.2 -> 3.5 ms, process CPU 87.9 -> 82.5%). It
+// was off there from 12-04 for pause-menu crashes (half-built Scaleform objects), but those began
+// on 12-02, before the guard existed, with the fence waits (off on the iPhone since) and came with
+// the HUD scaling's safe-zone writes (since removed); guard on with the waits off opened the menu
+// every time on 12-04.
 #define GTAV_DRAW_GUARD_DEFAULT true
-#endif
 
 REXCVAR_DEFINE_BOOL(gtav_native_draw_guard, GTAV_DRAW_GUARD_DEFAULT, "GTAV",
                     "Write-protect the guest memory of queued draws and save a page's old contents when the "
                     "game writes it before the draw is recorded (no torn meshes); read at start");
+
+REXCVAR_DEFINE_BOOL(gtav_native_draw_guard_release, true, "GTAV",
+                    "Draw guard: pages the game rewrites every frame or two are unprotected as soon as the "
+                    "frames that read them are recorded, instead of at the game's next write (a fault each)");
+
+// 12-06, a tank downtown with five stars (M5): ~240 write faults a frame, 97% of them the game
+// writing a page that a draw of the frame still being built had read. It fills its dynamic buffers
+// batch by batch between the draws (write, draw, write the next vertices on the same page, draw):
+// every draw protected the page again and every fill faulted, never with anything to save (a fill
+// before the frame is finished is read by the real GPU too). The signal, the SDK's handler and the
+// protect calls were about a fifth of the game's render thread.
+REXCVAR_DEFINE_BOOL(gtav_native_draw_guard_defer, true, "GTAV",
+                    "Draw guard: the pages a frame's draws read are write-protected when the frame is finished "
+                    "(its swap) instead of at each draw; a GPU fence still protects at once (live)");
 
 namespace gtav::native::draw_guard {
 namespace {
@@ -50,6 +66,10 @@ bool g_ready = false;
 // thread only. Read by OnWrite on whichever game thread faults.
 std::unique_ptr<std::atomic<uint64_t>[]> g_last, g_prev;
 std::unique_ptr<std::atomic<uint64_t>[]> g_armed;  // bit per page: write-protected by Use or Fenced
+// --gtav_native_draw_guard_defer: the pages read by the frame being built that are not protected
+// yet (a bit per page and the list), armed by BeginFrame. The game's render thread only.
+std::unique_ptr<uint64_t[]> g_queued;
+std::vector<uint32_t> g_queue;
 // Per page: the latest draw of the frame being built whose GPU fence was reached and that reads
 // it, as (frame + 1) << 24 | (draw + 1), written by the command processor (Fenced).
 std::unique_ptr<std::atomic<uint64_t>[]> g_fenced;
@@ -84,13 +104,59 @@ struct SpinLock {
   ~SpinLock() { g_lock.clear(std::memory_order_release); }
 };
 
-std::atomic<uint64_t> g_faults{0}, g_saves{0}, g_drops{0}, g_views{0}, g_runs{0};
+std::atomic<uint64_t> g_faults{0}, g_saves{0}, g_drops{0}, g_views{0}, g_runs{0}, g_released{0};
+std::atomic<uint64_t> g_faults_total{0};
+// Moves at every write notification (a fault, a release, another watcher's): while it stands, no
+// page lost its protection and no write epoch moved (capture.cpp skips a repeat draw's Use).
+std::atomic<uint64_t> g_generation{1};
+// Faults by how long ago the written system page was last read by a draw: the frame being built,
+// 1, 2, 3-8, 9+ frames before it, never; and of all of them, those with no page armed there.
+std::atomic<uint64_t> g_fault_age[6], g_fault_unarmed{0};
+
+// Hot pages. The game refills its dynamic buffers (rings of vertices and indices) every frame or
+// two, long after the frame that drew from them was recorded: each such write faulted only to find
+// nothing to save (12-06, a tank downtown with five stars on the M5: 183 faults a frame, under 15%
+// of them saving a page; the signal, the SDK's handler and its two system calls were ~15% of the
+// game's render thread, the busiest thread there). A page earns kHeatPerFault credits per fault;
+// arming it spends one, and while it has kHotHeat or more it is released again (Release) by the
+// render thread as soon as the frames that read it are recorded: the game's next write then goes
+// straight through. A page written once and then left alone (a mesh streamed in) spends its
+// credits in one release and stays protected after that.
+std::unique_ptr<std::atomic<uint8_t>[]> g_heat;
+constexpr uint32_t kHeatPerFault = 32, kHotHeat = 32, kHeatMax = 224;
+// Arming a page and releasing hot ones exclude each other. OnWrite never takes it (it runs under
+// the SDK's global lock, which both of those take inside).
+std::mutex g_arm_mutex;
+std::vector<uint32_t> g_hot_armed;  // under g_arm_mutex: hot pages armed, to release once recorded
+thread_local bool t_releasing = false;  // Release's notifications: not the game's writes
 constexpr uint32_t kEpochCells = 1u << 16;  // 4 KB pages, folded
 std::atomic<uint32_t> g_epochs[kEpochCells];
 
 std::pair<uint32_t, uint32_t> OnWrite(void*, uint32_t physical, uint32_t length, bool) {
+  g_generation.fetch_add(1, std::memory_order_seq_cst);
   if (physical >= kPhysicalSize || !length) return {physical, length};
-  g_faults.fetch_add(1, std::memory_order_relaxed);
+  if (!t_releasing) {
+    g_faults.fetch_add(1, std::memory_order_relaxed);
+    g_faults_total.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t a = physical >> kPageShift;
+    const uint32_t b = uint32_t(std::min<uint64_t>((uint64_t(physical) + length - 1) >> kPageShift, kPages - 1));
+    {
+      uint64_t newest = 0;
+      bool armed = false;
+      for (uint32_t pg = a; pg <= b; pg++) {
+        newest = std::max(newest, g_last[pg].load(std::memory_order_relaxed));
+        armed |= (g_armed[pg >> 6].load(std::memory_order_relaxed) >> (pg & 63)) & 1;
+      }
+      const uint64_t now = g_building.load(std::memory_order_relaxed) + 1;
+      const uint64_t age = newest ? (now > newest ? now - newest : 0) : ~0ull;
+      g_fault_age[!newest ? 5 : age == 0 ? 0 : age == 1 ? 1 : age == 2 ? 2 : age <= 8 ? 3 : 4].fetch_add(1, std::memory_order_relaxed);
+      if (!armed) g_fault_unarmed.fetch_add(1, std::memory_order_relaxed);
+    }
+    for (uint32_t pg = a; pg <= b; pg++) {
+      const uint32_t heat = g_heat[pg].load(std::memory_order_relaxed);
+      g_heat[pg].store(uint8_t(std::min(heat + kHeatPerFault, kHeatMax)), std::memory_order_relaxed);
+    }
+  }
   {  // (the written pages' epochs: WriteEpochs)
     const uint32_t a = physical >> 12, b = uint32_t((uint64_t(physical) + length - 1) >> 12);
     for (uint32_t pg = a; pg <= b; pg++) g_epochs[pg & (kEpochCells - 1)].fetch_add(1, std::memory_order_relaxed);
@@ -101,7 +167,7 @@ std::pair<uint32_t, uint32_t> OnWrite(void*, uint32_t physical, uint32_t length,
   const uint32_t last = uint32_t(std::min<uint64_t>((uint64_t(physical) + length - 1) >> kPageShift, kPages - 1));
   const uint8_t* base = REX_KERNEL_MEMORY()->TranslatePhysical(0);
   for (uint32_t p = first; p <= last; p++) {
-    g_armed[p >> 6].fetch_and(~(uint64_t(1) << (p & 63)), std::memory_order_acq_rel);
+    g_armed[p >> 6].fetch_and(~(uint64_t(1) << (p & 63)), std::memory_order_seq_cst);
     // The latest frame before the one being built that read the page.
     const uint64_t l = g_last[p].load(std::memory_order_acquire), v = g_prev[p].load(std::memory_order_acquire);
     const uint64_t older = l && l - 1 < building ? l : v;
@@ -132,6 +198,9 @@ std::pair<uint32_t, uint32_t> OnWrite(void*, uint32_t physical, uint32_t length,
     g_held.fetch_add(1, std::memory_order_release);
     g_saves.fetch_add(1, std::memory_order_relaxed);
   }
+  // Again after the state changed: a draw that read the generation between the bump at the entry
+  // and the armed bits being cleared must not take it for current (capture.cpp, repeat draws).
+  g_generation.fetch_add(1, std::memory_order_seq_cst);
   return {physical, length};  // unwatch only the pages written
 }
 
@@ -143,7 +212,9 @@ void Init() {
   g_saved = std::make_unique<std::atomic<uint8_t>[]>(kPages);
   g_fenced = std::make_unique<std::atomic<uint64_t>[]>(kPages);
   g_head = std::make_unique<uint32_t[]>(kPages);
+  g_heat = std::make_unique<std::atomic<uint8_t>[]>(kPages);
   for (uint32_t p = 0; p < kPages; p++) {
+    g_heat[p].store(0, std::memory_order_relaxed);
     g_last[p].store(0, std::memory_order_relaxed);
     g_prev[p].store(0, std::memory_order_relaxed);
     g_saved[p].store(0, std::memory_order_relaxed);
@@ -152,6 +223,9 @@ void Init() {
   }
   g_armed = std::make_unique<std::atomic<uint64_t>[]>(kPages / 64);
   for (uint32_t w = 0; w < kPages / 64; w++) g_armed[w].store(0, std::memory_order_relaxed);
+  g_queued = std::make_unique<uint64_t[]>(kPages / 64);
+  std::fill_n(g_queued.get(), kPages / 64, uint64_t(0));
+  g_queue.reserve(4096);
   g_slots = std::make_unique<Slot[]>(kSlots);
   g_data = std::make_unique<uint8_t[]>(size_t(kSlots) * kPageSize);
   g_free = std::make_unique<uint32_t[]>(kSlots);
@@ -179,14 +253,24 @@ bool Enabled() {
   return g_ready;
 }
 
-void BeginFrame(uint64_t frame) {
-  if (g_ready) g_building.store(frame, std::memory_order_release);
+bool Protected(uint32_t physical, uint32_t size) {
+  if (!g_ready || !size || physical >= kPhysicalSize) return false;
+  const uint32_t first = physical >> kPageShift;
+  const uint32_t last = uint32_t(std::min<uint64_t>((uint64_t(physical) + size - 1) >> kPageShift, kPages - 1));
+  if (first < kFirstPage) return false;
+  for (uint32_t p = first; p <= last; p++)
+    if (!((g_armed[p >> 6].load(std::memory_order_relaxed) >> (p & 63)) & 1)) return false;
+  return true;
 }
 
 // Write-protects the pages [first, last] not armed yet; `mark` runs for each page first.
+// `mark` stores the page's reader (seq_cst) before its armed bit is read here (seq_cst): Release
+// clears the bit and then reads the readers, so one of the two sees the other (no page is left
+// unprotected with a reader that Release did not see).
 template <typename Mark>
 void Arm(uint32_t first, uint32_t last, Mark mark) {
   uint32_t run = kNone;
+  std::unique_lock<std::mutex> lock(g_arm_mutex, std::defer_lock);
   auto arm = [&](uint32_t end) {  // pages [run, end)
     REX_KERNEL_MEMORY()->EnablePhysicalMemoryAccessCallbacks(run << kPageShift, (end - run) << kPageShift, true, false);
     g_runs.fetch_add(1, std::memory_order_relaxed);
@@ -195,15 +279,87 @@ void Arm(uint32_t first, uint32_t last, Mark mark) {
   for (uint32_t p = first; p <= last; p++) {
     mark(p);
     const uint64_t bit = uint64_t(1) << (p & 63);
-    if (g_armed[p >> 6].load(std::memory_order_acquire) & bit) {
+    if (g_armed[p >> 6].load(std::memory_order_seq_cst) & bit) {
       if (run != kNone) arm(p);
       continue;
     }
+    if (!lock.owns_lock()) lock.lock();  // (a release in progress finishes first)
     // Armed before the SDK call: a write landing in between faults and clears it again.
-    g_armed[p >> 6].fetch_or(bit, std::memory_order_acq_rel);
+    g_armed[p >> 6].fetch_or(bit, std::memory_order_seq_cst);
+    if (const uint32_t heat = g_heat[p].load(std::memory_order_relaxed); heat >= kHotHeat) {
+      g_heat[p].store(uint8_t(heat - 1), std::memory_order_relaxed);
+      g_hot_armed.push_back(p);
+    }
     if (run == kNone) run = p;
   }
   if (run != kNone) arm(last + 1);
+}
+
+// Render thread, frames below `floor` recorded: the hot pages armed for them are unprotected now,
+// through the SDK's own write notification (its other watchers, the texture cache among them, see
+// a write there; OnWrite runs for these pages as for a write by the game, and saves what a frame
+// still to be recorded reads on the same system page).
+void Release(uint64_t floor) {
+  std::lock_guard<std::mutex> lock(g_arm_mutex);
+  if (g_hot_armed.empty()) return;
+  if (!REXCVAR_GET(gtav_native_draw_guard_release)) {
+    g_hot_armed.clear();
+    return;
+  }
+  std::sort(g_hot_armed.begin(), g_hot_armed.end());
+  g_hot_armed.erase(std::unique(g_hot_armed.begin(), g_hot_armed.end()), g_hot_armed.end());
+  static std::vector<uint32_t> later, go;  // (render thread only, under the mutex)
+  later.clear(), go.clear();
+  // The notification unprotects whole system pages (16 KB on Apple: four of these pages, and one
+  // of the views is a page off): a page goes only when none of the pages 3 either side of it is
+  // read by a frame still to be recorded. Those would be saved as for a write (a copy each, and
+  // their draws then read through the copies), which is what tripled the faults in the first try.
+  auto pending = [floor](uint32_t p) {
+    const uint32_t a = p >= kFirstPage + 3 ? p - 3 : kFirstPage, b = std::min(p + 3, kPages - 1);
+    for (uint32_t q = a; q <= b; q++) {
+      const uint64_t last = g_last[q].load(std::memory_order_seq_cst);
+      const uint64_t fenced = g_fenced[q].load(std::memory_order_seq_cst) >> kDrawBits;
+      if (last > floor || fenced > floor) return true;
+    }
+    return false;
+  };
+  for (uint32_t p : g_hot_armed) {
+    if (pending(p)) {
+      later.push_back(p);
+      continue;
+    }
+    if (!(g_armed[p >> 6].load(std::memory_order_seq_cst) & (uint64_t(1) << (p & 63)))) continue;  // a write got there first
+    // The armed bits of the whole neighbourhood go first; a draw that read one of them set (and
+    // so did not arm) stored its frame before that, and is seen by the second look.
+    const uint32_t a = p >= kFirstPage + 3 ? p - 3 : kFirstPage, b = std::min(p + 3, kPages - 1);
+    uint32_t were = 0;
+    for (uint32_t q = a; q <= b; q++) {
+      const uint64_t bit = uint64_t(1) << (q & 63);
+      if (g_armed[q >> 6].fetch_and(~bit, std::memory_order_seq_cst) & bit) were |= 1u << (q - a);
+    }
+    if (pending(p)) {  // stays protected
+      for (uint32_t q = a; q <= b; q++)
+        if (were & (1u << (q - a))) g_armed[q >> 6].fetch_or(uint64_t(1) << (q & 63), std::memory_order_seq_cst);
+      later.push_back(p);
+      continue;
+    }
+    go.push_back(p);
+  }
+  g_hot_armed.swap(later);
+  auto* mem = REX_KERNEL_MEMORY();
+  t_releasing = true;
+  for (size_t i = 0; i < go.size();) {
+    size_t j = i + 1;
+    while (j < go.size() && go[j] == go[j - 1] + 1) j++;
+    const uint32_t physical = go[i] << kPageShift, length = uint32_t(j - i) << kPageShift;
+    // The three views of physical memory (the last one starts a page in).
+    for (uint32_t view : {0xA0000000u + physical, 0xC0000000u + physical, 0xE0000000u + physical - 0x1000u})
+      mem->TriggerPhysicalMemoryCallbacks(rex::thread::global_critical_region::AcquireDirect(), view, length, true, true);
+    g_released.fetch_add(j - i, std::memory_order_relaxed);
+    i = j;
+  }
+  t_releasing = false;
+  // (OnWrite cleared the armed bits of every page of the system pages it was told about.)
 }
 
 void Use(uint32_t physical, uint32_t size, uint64_t frame) {
@@ -211,13 +367,54 @@ void Use(uint32_t physical, uint32_t size, uint64_t frame) {
   const uint32_t first = std::max(physical >> kPageShift, kFirstPage);
   const uint32_t last = uint32_t(std::min<uint64_t>((uint64_t(physical) + size - 1) >> kPageShift, kPages - 1));
   const uint64_t tag = frame + 1;
-  Arm(first, last, [&](uint32_t p) {
+  auto mark = [&](uint32_t p) {
     const uint64_t l = g_last[p].load(std::memory_order_relaxed);
     if (l != tag) {
       if (l < tag) g_prev[p].store(l, std::memory_order_release);
-      g_last[p].store(tag, std::memory_order_release);
+      g_last[p].store(tag, std::memory_order_seq_cst);
     }
-  });
+  };
+  if (!REXCVAR_GET(gtav_native_draw_guard_defer)) {
+    Arm(first, last, mark);
+    return;
+  }
+  // Protected at the frame's swap (BeginFrame). Until then a write is the game filling the buffer
+  // for these draws; a page an earlier frame still needs is protected since that frame's swap, and
+  // one whose draws the GPU is done with since their fence (Fenced).
+  for (uint32_t p = first; p <= last; p++) {
+    mark(p);
+    const uint64_t bit = uint64_t(1) << (p & 63);
+    if ((g_armed[p >> 6].load(std::memory_order_seq_cst) & bit) || (g_queued[p >> 6] & bit)) continue;
+    g_queued[p >> 6] |= bit;
+    g_queue.push_back(p);
+  }
+}
+
+void BeginFrame(uint64_t frame) {
+  if (!g_ready) return;
+  if (g_queue.empty()) {
+    g_building.store(frame, std::memory_order_release);
+    return;
+  }
+  std::sort(g_queue.begin(), g_queue.end());
+  auto arm_runs = [] {
+    for (size_t i = 0; i < g_queue.size();) {
+      size_t j = i + 1;
+      while (j < g_queue.size() && g_queue[j] == g_queue[j - 1] + 1) j++;
+      Arm(g_queue[i], g_queue[j - 1], [](uint32_t) {});
+      i = j;
+    }
+  };
+  // Protected before the frame counts as finished: from the store on, a write by any game thread
+  // faults and is saved. (Storing first left the frame's pages open while they were being
+  // protected, ~60 SDK calls: a write then was not saved.)
+  arm_runs();
+  g_building.store(frame, std::memory_order_release);
+  // A fill that landed in between un-protected its page (nothing to save: the frame was still
+  // being built, as for any fill before the swap). Protected again; armed pages cost a bit test.
+  arm_runs();
+  for (const uint32_t p : g_queue) g_queued[p >> 6] &= ~(uint64_t(1) << (p & 63));
+  g_queue.clear();
 }
 
 void Fenced(uint32_t physical, uint32_t size, uint64_t frame, uint32_t draw) {
@@ -228,7 +425,7 @@ void Fenced(uint32_t physical, uint32_t size, uint64_t frame, uint32_t draw) {
   const uint64_t tag = (frame + 1) << kDrawBits | (draw + 1);
   Arm(first, last, [&](uint32_t p) {
     uint64_t seen = g_fenced[p].load(std::memory_order_relaxed);
-    while (seen < tag && !g_fenced[p].compare_exchange_weak(seen, tag, std::memory_order_acq_rel)) {
+    while (seen < tag && !g_fenced[p].compare_exchange_weak(seen, tag, std::memory_order_seq_cst)) {
     }
   });
   uint64_t seen = g_fence_count.load(std::memory_order_relaxed);
@@ -240,6 +437,7 @@ void Recorded(uint64_t frame) {
   if (!g_ready) return;
   const uint64_t floor = frame + 1;
   g_floor.store(floor, std::memory_order_release);
+  Release(floor);
   if (!g_held.load(std::memory_order_acquire)) return;
   SpinLock lock;
   // A page saved while frame W was built serves frames below W, and W's fenced draws: once those
@@ -297,6 +495,9 @@ const uint8_t* View(uint32_t physical, uint32_t size, uint64_t frame, uint32_t d
   return scratch.data();
 }
 
+uint64_t FaultsTotal() { return g_faults_total.load(std::memory_order_relaxed); }
+uint64_t Generation() { return g_generation.load(std::memory_order_seq_cst); }
+
 Stats TakeStats() {
   Stats s;
   s.faults = g_faults.exchange(0, std::memory_order_relaxed);
@@ -304,6 +505,9 @@ Stats TakeStats() {
   s.dropped = g_drops.exchange(0, std::memory_order_relaxed);
   s.views = g_views.exchange(0, std::memory_order_relaxed);
   s.armed_runs = g_runs.exchange(0, std::memory_order_relaxed);
+  s.released = g_released.exchange(0, std::memory_order_relaxed);
+  for (int i = 0; i < 6; i++) s.age[i] = g_fault_age[i].exchange(0, std::memory_order_relaxed);
+  s.unarmed = g_fault_unarmed.exchange(0, std::memory_order_relaxed);
   s.held = g_held.load(std::memory_order_relaxed);
   return s;
 }

@@ -27,8 +27,12 @@ bool Enabled();
 // no write reached a protected page of it since (the game thread's buffer samples are reused).
 uint64_t WriteEpochs(uint32_t physical, uint32_t size);
 
+// Every page of [physical, physical + size) is write-protected now: a write since would have moved
+// WriteEpochs (false below the tracked range).
+bool Protected(uint32_t physical, uint32_t size);
+
 // Game thread, at each draw: [physical, physical + size) is read by a draw of `frame` (the frame
-// being built).
+// being built). Its pages are write-protected from the frame's swap on (BeginFrame).
 void Use(uint32_t physical, uint32_t size, uint64_t frame);
 
 // Command processor, when it reaches the GPU fence after draw `draw` (its index in the frame) of
@@ -52,9 +56,15 @@ const uint8_t* View(uint32_t physical, uint32_t size, uint64_t frame, uint32_t d
 
 // Counters since the last call (the renderer's 10 s log line).
 struct Stats {
-  uint64_t faults = 0, saved = 0, dropped = 0, views = 0, armed_runs = 0;
+  uint64_t faults = 0, saved = 0, dropped = 0, views = 0, armed_runs = 0, released = 0;
+  uint64_t age[6] = {}, unarmed = 0;  // faults by frames since the page's last draw: 0, 1, 2, 3-8, 9+, never
   uint32_t held = 0;
 };
 Stats TakeStats();
+uint64_t FaultsTotal();  // write faults since the start (the A/B log)
+// Moves whenever a write notification ran for any page (a fault, an early release): while it
+// stands since a buffer's Use, that Use need not be repeated in the same frame and the buffer's
+// WriteEpochs and Protected are unchanged or stricter.
+uint64_t Generation();
 
 }  // namespace gtav::native::draw_guard

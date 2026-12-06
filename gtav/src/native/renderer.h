@@ -34,7 +34,7 @@ FramePacket TakeSpare();
 // Writes the last frames kept by --gtav_native_replay to logs/replay (F8 or `; phones: a four-finger tap).
 void RequestReplay();
 
-// Capture bundle (controller L3 + R3, a four-finger tap, ` on a keyboard): logs/capture/<frame>/
+// Capture bundle (a four-finger tap, ` on a keyboard): logs/capture/<frame>/
 // with the frame as shown (the window's whole picture, also without MetalFX upscaling), the
 // game's frame, info.txt (position, camera, sizes, settings), the replay of the frames before and
 // a frame dump of the next one.

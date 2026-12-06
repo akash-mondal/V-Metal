@@ -117,6 +117,7 @@ int g_key_steps = 0;
 int g_drivetest = 0;
 std::chrono::steady_clock::time_point g_drivetest_at{};
 bool g_drive_here = false;
+std::string g_drive_model = "BLISTA";  // "drivetest here RHINO": another model (a tank: stress tests)
 float g_drive_pos[4] = {};  // x, y, z, heading of the car
 // "sky": the player (or the vehicle they are in) held still high above the map (horizon checks).
 uint32_t g_sky_entity = 0;
@@ -669,6 +670,9 @@ REX_HOOK_RAW(sub_82CE9CA8) {
           if (cmd == "drivetest") {
             const auto F = [](float f) { return std::bit_cast<uint32_t>(f); };
             g_drive_here = arg == "here";  // "drivetest here": at the player's spot (city traffic)
+            g_drive_model = rest.empty() ? "BLISTA" : rest;
+            while (!g_drive_model.empty() && g_drive_model.back() == ' ') g_drive_model.pop_back();
+            while (!g_drive_model.empty() && g_drive_model.front() == ' ') g_drive_model.erase(0, 1);
             if (g_drive_here) {
               uint32_t xyz[3];
               CallVector(ctx, base, sub_82C9ADD8, {ped, 1}, xyz);
@@ -680,7 +684,7 @@ REX_HOOK_RAW(sub_82CE9CA8) {
               g_drive_pos[0] = kDriveX, g_drive_pos[1] = kDriveY, g_drive_pos[2] = kDriveZ, g_drive_pos[3] = kDriveHeading;
               Call(ctx, base, sub_82C9C000, {ped, F(kDriveX), F(kDriveY + 20.0f), F(kDriveZ), 0, 0, 0});
             }
-            Call(ctx, base, sub_82CF0CC0, {Joaat("BLISTA")});
+            Call(ctx, base, sub_82CF0CC0, {Joaat(g_drive_model.c_str())});
             g_drivetest = 1;
             g_drivetest_at = now + std::chrono::seconds(8);
             REXLOG_INFO("[controls] drivetest: teleported, loading");
@@ -763,9 +767,9 @@ REX_HOOK_RAW(sub_82CE9CA8) {
     }
     if (g_drivetest == 1 && now >= g_drivetest_at) {
       const auto F = [](float f) { return std::bit_cast<uint32_t>(f); };
-      if (Call(ctx, base, sub_82CF0A90, {Joaat("BLISTA")}) & 0xFF) {
+      if (Call(ctx, base, sub_82CF0A90, {Joaat(g_drive_model.c_str())}) & 0xFF) {
         if (!g_drive_here) Call(ctx, base, sub_82CA4DB8, {F(kDriveX), F(kDriveY), F(kDriveZ), F(80.0f), 1, 0, 0, 0});
-        const uint32_t vehicle = Call(ctx, base, sub_82D5CBC8, {Joaat("BLISTA"), F(g_drive_pos[0]), F(g_drive_pos[1]),
+        const uint32_t vehicle = Call(ctx, base, sub_82D5CBC8, {Joaat(g_drive_model.c_str()), F(g_drive_pos[0]), F(g_drive_pos[1]),
                                                                 F(g_drive_pos[2] + 0.5f), F(g_drive_pos[3]), 1, 1});
         if (vehicle) {
           Call(ctx, base, sub_82D4E168, {vehicle});
@@ -775,7 +779,7 @@ REX_HOOK_RAW(sub_82CE9CA8) {
         }
         REXLOG_INFO("[controls] drivetest: vehicle {:08X} (guest memory base {})", vehicle, static_cast<const void*>(base));
       } else {  // requested again every try, as the "model" command does
-        Call(ctx, base, sub_82CF0CC0, {Joaat("BLISTA")});
+        Call(ctx, base, sub_82CF0CC0, {Joaat(g_drive_model.c_str())});
         static int tries = 0;
         if (++tries % 10 == 0) REXLOG_INFO("[controls] drivetest: model not loaded after {} tries", tries);
         g_drivetest_at = now + std::chrono::milliseconds(200);

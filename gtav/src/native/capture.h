@@ -52,6 +52,11 @@ QueryOverride OverrideQueryResult(uint32_t query, uint32_t* samples);
 // Guest frame boundary (before the guest's Swap runs): hands the frame to the renderer.
 void OnCaptureSwap(uint32_t front_buffer);
 uint64_t GuestFrame();
+// For the A/B log: buffer fingerprints read (CaptureSample) and the CPU time of the game's render
+// thread, both since the start.
+uint64_t SampleReads();
+void SampleReasons(uint64_t out[6]);
+double GameRenderThreadCpuMs();
 // Render thread, before recording frame f: moves the fence-time copies of its draws into it.
 struct FramePacket;
 void ApplyFenceCopies(FramePacket& f);

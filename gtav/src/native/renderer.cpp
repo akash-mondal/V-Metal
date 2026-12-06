@@ -9,6 +9,8 @@
 #include "frame.h"
 #include "hud.h"
 #include "menu.h"
+#include "draw_guard.h"
+#include "hud.h"
 #include "controls.h"
 #include "paths.h"
 #include "shader_compiler.h"
@@ -345,16 +347,9 @@ class Renderer {
       // open the D-pad moves, A activates and B closes.
       case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
       case SDL_EVENT_GAMEPAD_BUTTON_UP: {
-        static bool rb = false, back = false, ls = false, rs = false;
+        static bool rb = false, back = false;
         const bool down = e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
         const auto button = SDL_GamepadButton(e->gbutton.button);
-        // L3 + R3 (both sticks clicked, in either order): a capture bundle (RequestCapture).
-        if (button == SDL_GAMEPAD_BUTTON_LEFT_STICK || button == SDL_GAMEPAD_BUTTON_RIGHT_STICK) {
-          bool& held = button == SDL_GAMEPAD_BUTTON_LEFT_STICK ? ls : rs;
-          if (down && !held && (button == SDL_GAMEPAD_BUTTON_LEFT_STICK ? rs : ls)) RequestCapture();
-          held = down;
-          break;
-        }
         if (button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER || button == SDL_GAMEPAD_BUTTON_BACK) {
           bool& held = button == SDL_GAMEPAD_BUTTON_BACK ? back : rb;
           if (down && !held && (button == SDL_GAMEPAD_BUTTON_BACK ? rb : back)) menu::OnEscape();
@@ -534,7 +529,11 @@ class Renderer {
           // same density, including after window resizes and fullscreen transitions.
           SDL_WindowFlags window_flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE;
           window_flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
-          r->window_ = SDL_CreateWindow(on ? "V Metal" : "V Metal - native renderer (shadow)", 1280, 720,
+          // GTAV_NATIVE_WINDOW_SIZE=WxH: the window's size (tests at a phone's screen size).
+          int win_w = 1280, win_h = 720;
+          if (const char* size = std::getenv("GTAV_NATIVE_WINDOW_SIZE"))
+            if (std::sscanf(size, "%dx%d", &win_w, &win_h) != 2 || win_w < 320 || win_h < 180) win_w = 1280, win_h = 720;
+          r->window_ = SDL_CreateWindow(on ? "V Metal" : "V Metal - native renderer (shadow)", win_w, win_h,
                                         window_flags |
                                             (REXCVAR_GET(gtav_native_hidden) ? SDL_WINDOW_HIDDEN : 0));
           if (r->window_ && on) native_window_id_ = SDL_GetWindowID(r->window_);
@@ -1313,7 +1312,7 @@ class Renderer {
         std::filesystem::remove(request, ec);
         key_dump_ = true;
       }
-      // logs/capture_request (any content): a capture bundle, as L3 + R3 (scripted tests).
+      // logs/capture_request (any content): a capture bundle (scripted tests).
       auto capture = std::filesystem::path(LogPath("capture_request"));
       if (std::filesystem::exists(capture, ec)) {
         std::filesystem::remove(capture, ec);
@@ -1387,7 +1386,12 @@ class Renderer {
     const bool deferred = workers || REXCVAR_GET(gtav_native_record_thread);
     if (deferred) {
       if (!deferred_)
-        deferred_ = std::make_unique<DeferredCommandList>([] { PinToCores(REXCVAR_GET(gtav_native_record_worker_cores)); });
+        deferred_ = std::make_unique<DeferredCommandList>([] {
+          PinToCores(REXCVAR_GET(gtav_native_record_worker_cores));
+          // No QoS class on purpose: on the iPhone the worker then runs on the efficiency cores. Its
+          // draws take 1.3-1.9x longer there and the render thread waits for them, but 30 fps held
+          // and the whole process used less CPU (iPhone 17, 12-06): the cooler choice.
+        });
       if (const int32_t cores = REXCVAR_GET(gtav_native_record_worker_cores); cores != worker_cores_) {
         worker_cores_ = cores;
         deferred_->Reconfigure();
@@ -1976,9 +1980,13 @@ class Renderer {
     uint32_t n = 0, gpu_n = 0;
     std::vector<float> intervals;  // per frame, for the median and the 90th percentile
     // What was recorded, per side: a change that should draw the same picture keeps these equal.
-    uint64_t draws = 0, skipped = 0, passes = 0, barriers = 0;
+    uint64_t draws = 0, skipped = 0, passes = 0, barriers = 0, faults = 0, samples = 0;
+    double game_cpu = 0;  // the game's render thread (our capture hooks run on it)
   };
+  uint64_t ab_samples_before_ = 0;
+  double ab_game_cpu_before_ = 0;
   uint32_t ab_passes_before_ = 0, ab_barriers_before_ = 0;
+  uint64_t ab_faults_before_ = 0;
   AbStats ab_[2];
   int ab_phase_ = -1;  // -1: off or warming up
   int ab_slot_phase_[Backend::kFramesInFlight] = {-1, -1};
@@ -2034,6 +2042,9 @@ class Renderer {
   }
   void AbRecord(uint64_t presented) {
     auto now = std::chrono::steady_clock::now();
+    const uint64_t guard_faults = draw_guard::FaultsTotal();
+    const uint64_t samples = SampleReads();
+    const double game_cpu = GameRenderThreadCpuMs();
     if (ab_phase_ >= 0) {
       auto& a = ab_[ab_phase_];
       const double interval = std::chrono::duration<double, std::milli>(now - ab_last_).count();
@@ -2047,9 +2058,15 @@ class Renderer {
       a.draws += st.draws;
       a.skipped += st.skipped;
       a.passes += plume::g_statRenderPasses - ab_passes_before_;
+      a.faults += guard_faults - ab_faults_before_;  // (the game's threads: since the last frame)
+      a.samples += samples - ab_samples_before_;
+      a.game_cpu += game_cpu - ab_game_cpu_before_;
       a.barriers += plume::g_statBarriers - ab_barriers_before_;
     }
     ab_last_ = now;
+    ab_faults_before_ = guard_faults;
+    ab_samples_before_ = samples;
+    ab_game_cpu_before_ = game_cpu;
     if (!ab_name_.empty() && ab_frames_ % 1200 == 0 && ab_[0].n && ab_[1].n) {
       auto line = [](AbStats& a) {
         // "cpu": the render thread's own CPU time while recording (wall time on a loaded machine
@@ -2059,11 +2076,13 @@ class Renderer {
         std::sort(a.intervals.begin(), a.intervals.end());
         const float median = a.intervals[a.intervals.size() / 2], p90 = a.intervals[a.intervals.size() * 9 / 10];
         return fmt::format("{:.1f} fps (frame {:.2f} ms, median {:.1f}, p90 {:.1f}; record {:.2f}, cpu {:.2f}, idle {:.2f}, "
-                           "GPU {:.2f}; per frame {:.1f} draws, {:.2f} skipped, {:.2f} passes, {:.2f} barriers)",
+                           "GPU {:.2f}; per frame {:.1f} draws, {:.2f} skipped, {:.2f} passes, {:.2f} barriers, {:.1f} guard faults, {:.1f} samples, "
+                           "game render thread {:.2f} ms cpu)",
                            1000.0 * a.n / a.interval, a.interval / a.n, median, p90, a.record / a.n, a.record_cpu / a.n,
                            a.idle / a.n, a.gpu_n ? a.gpu / a.gpu_n : 0.0,
                            double(a.draws) / a.n, double(a.skipped) / a.n, double(a.passes) / a.n,
-                           double(a.barriers) / a.n);
+                           double(a.barriers) / a.n, double(a.faults) / a.n, double(a.samples) / a.n,
+                           a.game_cpu / a.n);
       };
       REXLOG_INFO("[native] A/B {} = {}: {} | = {}: {}", ab_name_, ab_values_[0], line(ab_[0]), ab_values_[1],
                   line(ab_[1]));

@@ -42,7 +42,7 @@ tools/ios/deploy.sh [--spirv]        # = make_app.sh --install + copies to Docum
 tools/ios/launch_when_unlocked.sh build/ios/run.log   # console log; game log: Documents/logs/gtav.log
 ```
 
-Patches: rexglue-sdk-gtav.patch, xenosrecomp-gtav.patch and plume-gtav.patch, applied as for the
+Patches: rexglue-sdk-gtav.patch (plus ffmpeg-gtav.patch in its thirdparty/FFmpeg), xenosrecomp-gtav.patch and plume-gtav.patch, applied as for the
 Mac (README, Build it). Phone-only paths are `GTAV_MOBILE`
 in backend.cpp (UBO constants, load-op clears, texture recheck interval) and the letterbox in
 renderer.cpp.

@@ -236,12 +236,13 @@ There is no prebuilt download yet; build from source on an Apple silicon Mac.
   need it), CMake 3.25+, Ninja and Python 3. Around 25 GB free.
 - For the phone: an **iPhone** on **iOS 17+**, an Apple ID to sign with, and Developer Mode.
 
-**1. Get the sources.** This repo plus three upstream trees at the exact commits it was built
+**1. Get the sources.** This repo plus three upstream trees (and the SDK's FFmpeg) at the exact commits it was built
 with, each with our patch applied. They go inside the repo folder (git ignores them):
 
 | Tree | Commit | Patch in this repo |
 |---|---|---|
 | [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) | `f5337cd` (v0.10.0) | `rexglue-sdk-gtav.patch` |
+| FFmpeg (the SDK's submodule) | as the SDK pins it | `ffmpeg-gtav.patch` |
 | [XenosRecomp](https://github.com/hedge-dev/XenosRecomp) | `990d03b` | `xenosrecomp-gtav.patch` |
 | [plume](https://github.com/renderbag/plume) | `230c502` | `plume-gtav.patch` |
 | [SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross) | fetched by CMake | none |
@@ -253,6 +254,7 @@ get() {  # get URL DIR COMMIT PATCH
   git -C "$2" submodule update --init --recursive && git -C "$2" apply "$PWD/$4"
 }
 get https://github.com/rexglue/rexglue-sdk.git   rexglue-sdk            f5337cd rexglue-sdk-gtav.patch
+git -C rexglue-sdk/thirdparty/FFmpeg apply "$PWD/ffmpeg-gtav.patch"  # audio decoder tables computed once
 get https://github.com/hedge-dev/XenosRecomp.git thirdparty/XenosRecomp 990d03b xenosrecomp-gtav.patch
 get https://github.com/renderbag/plume.git       thirdparty/plume       230c502 plume-gtav.patch
 ```
