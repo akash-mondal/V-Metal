@@ -44,6 +44,7 @@
 #include <fstream>
 #include "native/paths.h"
 #include "native/renderer.h"
+namespace gtav::native { uint64_t GuestFrame(); }
 
 REX_EXTERN(__imp__sub_82CE9CA8);  // PLAYER_PED_ID
 REX_EXTERN(sub_82C728A8);         // LOAD_STREAM(name, soundset)
@@ -99,6 +100,9 @@ REXCVAR_DEFINE_DOUBLE(gtav_shadow_cascade_scale, 1.0, "GTAV",
 REXCVAR_DEFINE_DOUBLE(gtav_shadow_split_weight, -1.0, "GTAV",
                       "Sun shadow cascades: how their distances are spread, 0 even .. 1 bunched near the camera "
                       "(-1: the game's)");
+REXCVAR_DEFINE_BOOL(gtav_tv_audio_fix, true, "GTAV",
+                    "TV and monitor sound through the game's 3D audio (distance, walls), as on the console: close the boot "
+                    "intro video the fast boot leaves open, then let video sound pick the game's mixer");
 REXCVAR_DEFINE_BOOL(gtav_debug_commands, false, "GTAV",
                     "Test hook: <exe>/logs/native_cmd is run on the script thread once per second "
                     "('kill' = SET_ENTITY_HEALTH(player, 0)) and deleted");
@@ -196,6 +200,59 @@ Handler At(uint8_t* base, uint32_t address) {
   constexpr uint64_t kTable = 0x82000000ull + 0x1F50000ull, kCodeBase = 0x82210000ull;
   return *reinterpret_cast<Handler*>(base + kTable + (address - kCodeBase) * 2);
 }
+// A plain guest function call (not a script command): r3/r4 in, r3 out, on scratch stack.
+uint32_t CallGuest(PPCContext& ctx, uint8_t* base, uint32_t fn, uint32_t r3 = 0, uint32_t r4 = 0) {
+  PPCContext saved = ctx;
+  ctx.r3.u64 = r3;
+  ctx.r4.u64 = r4;
+  ctx.r1.u64 = (ctx.r1.u32 - 1024) & ~15u;
+  At(base, fn)(ctx, base);
+  const uint32_t r = ctx.r3.u32;
+  ctx = saved;
+  return r;
+}
+
+// TV/monitor sound. Video sound (Bink) picks its output once: through the game's mixer, where a TV
+// is a 3D source (fades with distance, muffled by walls, quieter mix), or straight to the speakers
+// at full volume. At boot XAudio2 does not exist yet, so it goes straight out; the console then
+// switches it when the boot intro video closes (the loading-screen sequence closes the intro and
+// sets a pending re-init, sub_822BD260). Our loads end in ~4 s, before the intro ends, the sequence
+// resets and the intro is never closed, so every TV in the game stayed full volume everywhere.
+// Once in play: close the intro (its queued close, sub_83123B48), and when Bink has no sound open,
+// rerun the Bink sound init (sub_8312FDA8), which now takes the mixer path as the console does.
+void FixTvAudio(PPCContext& ctx, uint8_t* base) {
+  constexpr uint32_t kIntroMovie = 0x839F64A4, kLoadState = 0x839F6490;
+  constexpr uint32_t kBinkSoundSystem = 0x83E56014, kBinkSoundsOpen = 0x83E5601C;
+  constexpr uint32_t kMixerSoundSystem = 0x83128738, kBinkSoundInit = 0x8312FDA8, kQueueClose = 0x83123B48;
+  static int stage = 0;  // 0 check, 1 intro closed: wait for its sound, 2 done
+  if (stage == 2 || !REXCVAR_GET(gtav_tv_audio_fix)) return;
+  if (stage == 0) {
+    if (Load32(base, kBinkSoundSystem) == kMixerSoundSystem) { stage = 2; return; }  // (already right)
+    const uint32_t intro = Load32(base, kIntroMovie);
+    if (Load32(base, kLoadState) != 0) return;  // (the loading sequence still owns it)
+    if (intro) {
+      CallGuest(ctx, base, kQueueClose, intro);
+      Store32(base, kIntroMovie, 0);
+      REXLOG_INFO("[controls] tv audio: boot intro video {:08X} left open, closed", intro);
+    }
+    stage = 1;
+  }
+  static int waited = 0;
+  if (Load32(base, kBinkSoundsOpen) != 0) {
+    if (++waited == 600) REXLOG_WARN("[controls] tv audio: video sound still open, waiting");
+    return;
+  }
+  CallGuest(ctx, base, kBinkSoundInit);
+  stage = 2;
+  const bool ok = Load32(base, kBinkSoundSystem) == kMixerSoundSystem;
+  REXLOG_INFO("[controls] tv audio: video sound {}", ok ? "now goes through the game's 3D mixer" : "init did not switch");
+}
+constexpr uint32_t kIsCutscenePlaying = 0x82C78AA0;  // IS_CUTSCENE_PLAYING()
+constexpr uint32_t kGetInteriorFromEntity = 0x82CAFD18;  // GET_INTERIOR_FROM_ENTITY(entity): 0 outdoors
+constexpr uint32_t kCreateCheckpoint = 0x82C7CAF8;   // CREATE_CHECKPOINT(type, pos, next, radius, rgba, 0)
+constexpr uint32_t kDrawMarker = 0x82CB56D8;         // DRAW_MARKER(type, pos, dir, rot, scale, rgba, ...)
+int g_marker = -1;           // "marker [type]": a yellow mission marker drawn ahead of the player
+float g_marker_pos[3] = {};  // (where "marker" put it)
 constexpr uint32_t kSetEntityVelocity = 0x82C9C2A0;    // SET_ENTITY_VELOCITY(entity, x, y, z)
 constexpr uint32_t kSetEntityHasGravity = 0x82C9C2B0;  // SET_ENTITY_HAS_GRAVITY(entity, on)
 constexpr uint32_t kSetEntityInvincible = 0x82C9C088;  // SET_ENTITY_INVINCIBLE(entity, on)
@@ -393,6 +450,30 @@ REX_HOOK_RAW(sub_82CE9CA8) {
       g_look_steps--;
       rex::input::mnk::InjectMouseMotion(g_look[0], g_look[1]);
     }
+    FixTvAudio(ctx, base);
+    {  // (the renderer's light shadows rest during cutscenes)
+      static bool cut = false;
+      const bool now_cut = (Call(ctx, base, At(base, kIsCutscenePlaying), {}) & 0xFF) != 0;
+      if (now_cut != cut) {
+        cut = now_cut;
+        gtav::native::SetCutscene(cut);
+        REXLOG_INFO("[controls] cutscene {}", cut ? "playing" : "over");
+      }
+      // (and indoors: interiors keep their own lighting)
+      static bool inside = false;
+      const bool now_inside = Call(ctx, base, At(base, kGetInteriorFromEntity), {ped}) != 0;
+      if (now_inside != inside) {
+        inside = now_inside;
+        gtav::native::SetInterior(inside);
+        REXLOG_INFO("[controls] {}", inside ? "indoors" : "outdoors");
+      }
+    }
+    if (g_marker >= 0) {  // (scripts draw markers every frame)
+      const auto F = [](float f) { return std::bit_cast<uint32_t>(f); };
+      Call(ctx, base, At(base, kDrawMarker),
+           {uint32_t(g_marker), F(g_marker_pos[0]), F(g_marker_pos[1]), F(g_marker_pos[2]), F(0), F(0), F(0), F(0), F(0),
+            F(0), F(1.5f), F(1.5f), F(1.0f), 240, 200, 80, 140, 0, 0, 2, 0, 0, 0, 0});
+    }
     // The player's position for the renderer's captures and track log, twice a second.
     static auto next_pose = now;
     if (now >= next_pose) {
@@ -553,7 +634,13 @@ REX_HOOK_RAW(sub_82CE9CA8) {
                         Call(ctx, base, sub_82D1FEC8, {Joaat(arg)}));
           REXLOG_INFO("[controls] debug command '{}'", cmd);
           if (cmd == "kill") Call(ctx, base, sub_82C9C078, {ped, 0});
-          if (cmd == "weapon") {  // "weapon": give a carbine rifle (9999 rounds) and equip a gun (audio tests)
+          // "weapon <NAME>": give that weapon (WEAPON_SNIPERRIFLE...) and equip it (scope tests)
+          if (cmd == "weapon" && !arg.empty()) {
+            Call(ctx, base, sub_82D5C0C8, {ped, Joaat(arg.c_str()), 999, 0, 1});
+            Call(ctx, base, sub_82D5BFD0, {ped, Joaat(arg.c_str()), 1});
+            REXLOG_INFO("[controls] debug weapon: {}", arg);
+          }
+          if (cmd == "weapon" && arg.empty()) {  // "weapon": give a carbine rifle (9999 rounds) and equip a gun (audio tests)
             Call(ctx, base, sub_82D5C0C8, {ped, Joaat("WEAPON_CARBINERIFLE"), 9999, 0, 1});
             uint32_t equipped = 0;
             for (const char* w : {"WEAPON_CARBINERIFLE", "WEAPON_ASSAULTRIFLE", "WEAPON_ADVANCEDRIFLE",
@@ -584,6 +671,14 @@ REX_HOOK_RAW(sub_82CE9CA8) {
             rex::input::mnk::InjectFocus(true);
             rex::input::mnk::InjectKey(g_key, true);
           }
+          // "set <cvar> <value>": a setting changed while running (A/B tests).
+          if (cmd == "set" && !arg.empty()) {
+            std::string value = rest;
+            while (!value.empty() && value.front() == ' ') value.erase(0, 1);
+            while (!value.empty() && (value.back() == ' ' || value.back() == '\r')) value.pop_back();
+            rex::cvar::SetFlagByName(arg, value);
+            REXLOG_INFO("[controls] debug set: {} = {}", arg, value);
+          }
           // "clock <hour> [minute]": time of day, then held there (sun and lighting tests).
           if (cmd == "clock") {
             const uint32_t hour = uint32_t(std::atoi(arg.c_str())), minute = uint32_t(std::atoi(rest.c_str()));
@@ -595,7 +690,7 @@ REX_HOOK_RAW(sub_82CE9CA8) {
             const uint32_t vehicle = Call(ctx, base, sub_82D0C510, {ped, 0});
             if (vehicle) {
               Call(ctx, base, At(base, kSetVehicleLights), {vehicle, 2});
-              Call(ctx, base, At(base, kTaskLeaveVehicle), {ped, vehicle, 0});
+              if (arg != "stay") Call(ctx, base, At(base, kTaskLeaveVehicle), {ped, vehicle, 0});
             }
             REXLOG_INFO("[controls] debug lights: vehicle {:08X}", vehicle);
           }
@@ -608,6 +703,8 @@ REX_HOOK_RAW(sub_82CE9CA8) {
             std::istringstream words(rest);
             for (std::string w; words >> w;) {
               if (w == "ped") args.push_back(ped);
+              else if (w.rfind("s:", 0) == 0) args.push_back(ScratchString(ctx, base, w.substr(2)));  // one string arg
+              else if (w.rfind("h:", 0) == 0) args.push_back(Joaat(w.substr(2)));  // a name's hash
               else if (w == "veh") args.push_back(Call(ctx, base, sub_82D0C510, {ped, 0}));
               else if (w.find('.') != std::string::npos) args.push_back(std::bit_cast<uint32_t>(std::strtof(w.c_str(), nullptr)));
               else args.push_back(uint32_t(std::strtol(w.c_str(), nullptr, 0)));
@@ -625,6 +722,24 @@ REX_HOOK_RAW(sub_82CE9CA8) {
               }
             }
             REXLOG_INFO("[controls] debug native {} at {:08X}: {} args -> {:08X}", arg, fn, args.size(), r);
+          }
+          // "snapdump <pitch> [frames]": camera pitch snapped (relative), and a frame dump of the
+          // next frames (default 3, ~330 MB each) from the guest frame after it (water glitch tests).
+          if (cmd == "snapdump") {
+            static const uint32_t fn = NativeByName(base, "set_gameplay_cam_relative_pitch");
+            const int frames = rest.empty() ? 3 : std::max(1, std::atoi(rest.c_str()));
+            rex::cvar::SetFlagByName("gtav_native_dump_frames", std::to_string(frames));
+            if (fn) Call(ctx, base, At(base, fn), {std::bit_cast<uint32_t>(std::strtof(arg.c_str(), nullptr)),
+                                                    std::bit_cast<uint32_t>(1.0f)});
+            const uint64_t at = gtav::native::GuestFrame() + 1;
+            gtav::native::DumpFromGuestFrame(at);
+            REXLOG_INFO("[controls] debug snapdump: pitch {} then {} frames dumped from guest frame {}", arg, frames, at);
+          }
+          if (cmd == "addr") {  // "addr name1 name2 ...": script command handlers, not called
+            std::string names;
+            std::istringstream words(arg + " " + rest);
+            for (std::string w; words >> w;) names += fmt::format(" {}={:08X}", w, NativeByName(base, w));
+            REXLOG_INFO("[controls] debug addr:{}", names);
           }
           if (cmd == "boom") {
             static const uint32_t fn = NativeByName(base, "add_explosion");
@@ -655,7 +770,7 @@ REX_HOOK_RAW(sub_82CE9CA8) {
             REXLOG_INFO("[controls] debug poke {} = {}", arg, rest);
           }
           if (cmd == "pad") {  // "pad <hex XInput buttons> [ms]": held through the touch device (0x10 Start)
-            gtav::native::touch::DebugPress(uint16_t(std::strtoul(arg.c_str(), nullptr, 16)),
+            gtav::native::touch::DebugPress(uint32_t(std::strtoul(arg.c_str(), nullptr, 16)),
                                             rest.empty() ? 200 : std::atoi(rest.c_str()));
             REXLOG_INFO("[controls] debug pad {}", arg);
           }
@@ -680,6 +795,10 @@ REX_HOOK_RAW(sub_82CE9CA8) {
               g_drive_pos[1] = std::bit_cast<float>(xyz[1]);
               g_drive_pos[2] = std::bit_cast<float>(xyz[2]);
               g_drive_pos[3] = std::bit_cast<float>(Call(ctx, base, sub_82C9AF18, {ped}));
+              // ("drivetest here <heading>": the car facing that way, e.g. down a street)
+              char* end = nullptr;
+              const float h = std::strtof(rest.c_str(), &end);
+              if (end && end != rest.c_str()) g_drive_pos[3] = h, g_drive_model = "BLISTA";
             } else {
               g_drive_pos[0] = kDriveX, g_drive_pos[1] = kDriveY, g_drive_pos[2] = kDriveZ, g_drive_pos[3] = kDriveHeading;
               Call(ctx, base, sub_82C9C000, {ped, F(kDriveX), F(kDriveY + 20.0f), F(kDriveZ), 0, 0, 0});
@@ -734,11 +853,34 @@ REX_HOOK_RAW(sub_82CE9CA8) {
           if (cmd == "tp") {
             const auto F = [](float f) { return std::bit_cast<uint32_t>(f); };
             float x = 0, y = 0, z = 0;
-            if (std::sscanf((arg + rest).c_str(), "%f %f %f", &x, &y, &z) == 3) {
+            if (std::sscanf((arg + " " + rest).c_str(), "%f %f %f", &x, &y, &z) == 3) {
               const uint32_t vehicle = Call(ctx, base, sub_82D0C510, {ped, 0});
               Call(ctx, base, sub_82C9C000, {vehicle ? vehicle : ped, F(x), F(y), F(z), 0, 0, 0});
               REXLOG_INFO("[controls] debug tp: {} to {:.1f} {:.1f} {:.1f}", vehicle ? "vehicle" : "player", x, y, z);
             }
+          }
+          if (cmd == "marker") {  // "marker [type]": 4 m ahead of the player, on the ground; "marker off"
+            if (arg == "off") {
+              g_marker = -1;
+            } else {
+              uint32_t xyz[3];
+              CallVector(ctx, base, sub_82C9ADD8, {ped, 1}, xyz);
+              const float h = std::bit_cast<float>(Call(ctx, base, sub_82C9AF18, {ped})) * 3.14159265f / 180.0f;
+              g_marker_pos[0] = std::bit_cast<float>(xyz[0]) - std::sin(h) * 9.0f;
+              g_marker_pos[1] = std::bit_cast<float>(xyz[1]) + std::cos(h) * 9.0f;
+              g_marker_pos[2] = std::bit_cast<float>(xyz[2]) - 1.0f;
+              g_marker = arg.empty() ? 1 : std::atoi(arg.c_str());
+            }
+            if (g_marker >= 100) {  // "marker 1xx": a checkpoint of type xx there instead
+              const auto F = [](float f) { return std::bit_cast<uint32_t>(f); };
+              const uint32_t id = Call(ctx, base, At(base, kCreateCheckpoint),
+                                       {uint32_t(g_marker - 100), F(g_marker_pos[0]), F(g_marker_pos[1]), F(g_marker_pos[2]),
+                                        F(g_marker_pos[0] + 10.0f), F(g_marker_pos[1]), F(g_marker_pos[2]), F(2.0f), 240, 200,
+                                        80, 160, 0});
+              REXLOG_INFO("[controls] debug checkpoint type {}: id {}", g_marker - 100, id);
+              g_marker = -1;
+            }
+            REXLOG_INFO("[controls] debug marker {}", g_marker);
           }
           if (cmd == "car") {  // the nearest vehicle, driver's seat
             uint32_t xyz[3];

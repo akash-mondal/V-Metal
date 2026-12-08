@@ -42,5 +42,13 @@ void RequestCapture();
 // The player's position, heading (degrees) and input context, from the game thread (pc_controls):
 // captures and logs/track.csv.
 void SetPlayerPose(float x, float y, float z, float heading, int context);
+// Whether a cutscene plays (IS_CUTSCENE_PLAYING, from pc_controls): the light shadows rest then.
+void SetCutscene(bool playing);
+// Debug (snapdump): a frame dump starting at this guest frame (gtav_native_dump_frames frames).
+void DumpFromGuestFrame(uint64_t frame);
+bool Cutscene();
+// The player is inside an interior (the light shadows fade out there).
+void SetInterior(bool inside);
+bool Interior();
 
 }  // namespace gtav::native

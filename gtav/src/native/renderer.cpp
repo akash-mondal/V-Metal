@@ -161,6 +161,9 @@ std::unique_ptr<RenderInterface> CreateMetalInterface();
 void SetVulkanPipelineCacheData(std::vector<uint8_t> data);  // plume-gtav.patch
 std::vector<uint8_t> GetVulkanPipelineCacheData(RenderDevice* device);
 extern std::atomic<uint32_t> g_statRenderPasses, g_statBarriers;  // plume-gtav.patch
+#if defined(__APPLE__)
+extern std::atomic<uint64_t> g_statPassLoadBytes, g_statPassStoreBytes;  // plume_metal.cpp
+#endif
 extern bool g_exactBarrierStages;
 extern bool g_clearLoadOps;
 extern std::atomic<uint32_t> g_statLoadClears, g_statClearsInPass, g_statClearsPartial;
@@ -227,6 +230,8 @@ struct PlayerPose {
   int context = 0;
   bool valid = false;
 };
+
+static std::atomic<uint64_t> g_dump_from_guest{0};  // (DumpFromGuestFrame)
 
 class Renderer {
  public:
@@ -1120,11 +1125,27 @@ class Renderer {
       // filled by a blurred copy of the frame (--gtav_native_ambient_bars) or black.
       {
         // (Widescreen: the game's aspect ratio is the screen's, and the picture fills it.)
-        const float aspect = ShownAspect();
+        float aspect = ShownAspect();
+        // Widescreen: a 16:9-only full-screen layer (sniper scope, web page, save prompt) is shown
+        // in the middle 16:9 of the picture with blurred bars beside it; the pause menu, drawn at
+        // 16:9 over the whole frame (stretched by a wider screen), gets the frame shown at 16:9.
+        // (Held: on after 2 frames in a row, off after 8 without, so no single frame flashes bars.)
+        const bool paused = PauseMenuOpen();
+        const bool seen169 = aspect > 16.0f / 9.0f + 0.01f &&
+                             ((backend_ok_ && backend_.Overlay169ThisFrame()) || paused);
+        overlay169_run_ = seen169 ? std::max(overlay169_run_, 0) + 1 : std::min(overlay169_run_, 0) - 1;
+        const bool overlay169 = overlay169_shown_ ? overlay169_run_ > -8 : overlay169_run_ >= 2;
+        if (overlay169 && paused) aspect = 16.0f / 9.0f;
         float fw = float(w), fh = float(h), vw = fw, vh = fh;
         if (fw > fh * aspect) vw = fh * aspect; else vh = fw / aspect;
+        if (overlay169 != overlay169_shown_) {
+          overlay169_shown_ = overlay169;
+          REXLOG_INFO("[native] widescreen: 16:9 layer {} (side bars {})", overlay169 ? "on screen" : "gone",
+                      overlay169 ? "on" : "off");
+        }
         const bool bars = vw < fw - 1.0f || vh < fh - 1.0f;
-        const uint32_t ambient = bars && backend_ok_ && REXCVAR_GET(gtav_native_ambient_bars)
+        // (The 16:9 layer's bars are blurred as well, like the logos' and loading screens'.)
+        const uint32_t ambient = (bars || overlay169) && backend_ok_ && REXCVAR_GET(gtav_native_ambient_bars)
                                      ? backend_.AmbientShrink(list, present_descriptor)
                                      : 0;
         if (ambient) {
@@ -1137,12 +1158,18 @@ class Renderer {
           list->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
         }
         list->setViewports(plume::RenderViewport((fw - vw) * 0.5f, (fh - vh) * 0.5f, vw, vh));
+        if (overlay169 && aspect > 16.0f / 9.0f + 0.01f) {
+          const float cw = vw * (16.0f / 9.0f) / aspect;
+          list->setScissors(plume::RenderRect(int32_t(std::lround((fw - cw) * 0.5f)), int32_t((fh - vh) * 0.5f),
+                                              int32_t(std::lround((fw + cw) * 0.5f)), int32_t((fh + vh) * 0.5f)));
+        }
       }
       uint32_t mode = sdr ? PresentMode() & ~Backend::kPresentHdr : PresentMode();
       // (GSR 1: the frame as the game made it, upscaled in the blit itself)
       if (upscaler == 2 && upscale && present_descriptor == front_descriptor) mode |= Backend::kPresentGsr;
       backend_.Blit(list, present_descriptor, target_format, mode, PresentPeak(), hdr_ && !sdr);
       list->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
+      list->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
     } else {
       list->clearColor(0, plume::RenderColor(0.12f, 0.0f, 0.12f, 1.0f));
     }
@@ -1361,6 +1388,10 @@ class Renderer {
       } else {
         native_dump_at_ = frame.index;
       }
+    }
+    if (const uint64_t g = g_dump_from_guest.load(std::memory_order_relaxed); backend_ok_ && g && frame.index >= g) {
+      g_dump_from_guest.store(0, std::memory_order_relaxed);
+      native_dump_at_ = frame.index;
     }
     if (backend_ok_ && native_dump_at_ && frame.index >= native_dump_at_) {
       native_dump_at_ = 0;
@@ -1980,10 +2011,10 @@ class Renderer {
     uint32_t n = 0, gpu_n = 0;
     std::vector<float> intervals;  // per frame, for the median and the 90th percentile
     // What was recorded, per side: a change that should draw the same picture keeps these equal.
-    uint64_t draws = 0, skipped = 0, passes = 0, barriers = 0, faults = 0, samples = 0;
+    uint64_t draws = 0, skipped = 0, passes = 0, barriers = 0, faults = 0, samples = 0, load_bytes = 0, store_bytes = 0;
     double game_cpu = 0;  // the game's render thread (our capture hooks run on it)
   };
-  uint64_t ab_samples_before_ = 0;
+  uint64_t ab_samples_before_ = 0, ab_load_before_ = 0, ab_store_before_ = 0;
   double ab_game_cpu_before_ = 0;
   uint32_t ab_passes_before_ = 0, ab_barriers_before_ = 0;
   uint64_t ab_faults_before_ = 0;
@@ -2045,6 +2076,11 @@ class Renderer {
     const uint64_t guard_faults = draw_guard::FaultsTotal();
     const uint64_t samples = SampleReads();
     const double game_cpu = GameRenderThreadCpuMs();
+#if defined(__APPLE__)
+    const uint64_t load_bytes = plume::g_statPassLoadBytes, store_bytes = plume::g_statPassStoreBytes;
+#else
+    const uint64_t load_bytes = 0, store_bytes = 0;
+#endif
     if (ab_phase_ >= 0) {
       auto& a = ab_[ab_phase_];
       const double interval = std::chrono::duration<double, std::milli>(now - ab_last_).count();
@@ -2061,12 +2097,15 @@ class Renderer {
       a.faults += guard_faults - ab_faults_before_;  // (the game's threads: since the last frame)
       a.samples += samples - ab_samples_before_;
       a.game_cpu += game_cpu - ab_game_cpu_before_;
+      a.load_bytes += load_bytes - ab_load_before_;
+      a.store_bytes += store_bytes - ab_store_before_;
       a.barriers += plume::g_statBarriers - ab_barriers_before_;
     }
     ab_last_ = now;
     ab_faults_before_ = guard_faults;
     ab_samples_before_ = samples;
     ab_game_cpu_before_ = game_cpu;
+    ab_load_before_ = load_bytes, ab_store_before_ = store_bytes;
     if (!ab_name_.empty() && ab_frames_ % 1200 == 0 && ab_[0].n && ab_[1].n) {
       auto line = [](AbStats& a) {
         // "cpu": the render thread's own CPU time while recording (wall time on a loaded machine
@@ -2077,12 +2116,12 @@ class Renderer {
         const float median = a.intervals[a.intervals.size() / 2], p90 = a.intervals[a.intervals.size() * 9 / 10];
         return fmt::format("{:.1f} fps (frame {:.2f} ms, median {:.1f}, p90 {:.1f}; record {:.2f}, cpu {:.2f}, idle {:.2f}, "
                            "GPU {:.2f}; per frame {:.1f} draws, {:.2f} skipped, {:.2f} passes, {:.2f} barriers, {:.1f} guard faults, {:.1f} samples, "
-                           "game render thread {:.2f} ms cpu)",
+                           "game render thread {:.2f} ms cpu, passes load {:.1f} MB store {:.1f} MB)",
                            1000.0 * a.n / a.interval, a.interval / a.n, median, p90, a.record / a.n, a.record_cpu / a.n,
                            a.idle / a.n, a.gpu_n ? a.gpu / a.gpu_n : 0.0,
                            double(a.draws) / a.n, double(a.skipped) / a.n, double(a.passes) / a.n,
                            double(a.barriers) / a.n, double(a.faults) / a.n, double(a.samples) / a.n,
-                           a.game_cpu / a.n);
+                           a.game_cpu / a.n, a.load_bytes / 1048576.0 / a.n, a.store_bytes / 1048576.0 / a.n);
       };
       REXLOG_INFO("[native] A/B {} = {}: {} | = {}: {}", ab_name_, ab_values_[0], line(ab_[0]), ab_values_[1],
                   line(ab_[1]));
@@ -2148,6 +2187,8 @@ class Renderer {
   // blurred side bars for the logos, videos and loading screens (made for 16:9: they were
   // stretched), after a second without a world (no switching on the odd frame without one).
   int frames_without_world_ = 0;
+  bool overlay169_shown_ = false;  // the widescreen 16:9 layer's bars are shown
+  int overlay169_run_ = 0;  // frames in a row with (> 0) or without (< 0) such a layer
   float ShownAspect() {
     if ((backend_ok_ && backend_.SceneThisFrame()) || PauseMenuOpen()) frames_without_world_ = 0;
     else frames_without_world_ = std::min(frames_without_world_ + 1, 1000);
@@ -2281,6 +2322,13 @@ void RequestCapture() { Renderer::key_capture_ = true; }
 void SetPlayerPose(float x, float y, float z, float heading, int context) {
   Renderer::player_pose_.store({x, y, z, heading, context, true});
 }
+void DumpFromGuestFrame(uint64_t frame) { g_dump_from_guest.store(frame, std::memory_order_relaxed); }
+static std::atomic<bool> g_cutscene{false};
+void SetCutscene(bool playing) { g_cutscene.store(playing, std::memory_order_relaxed); }
+bool Cutscene() { return g_cutscene.load(std::memory_order_relaxed); }
+static std::atomic<bool> g_interior{false};
+void SetInterior(bool inside) { g_interior.store(inside, std::memory_order_relaxed); }
+bool Interior() { return g_interior.load(std::memory_order_relaxed); }
 
 }  // namespace gtav::native
 

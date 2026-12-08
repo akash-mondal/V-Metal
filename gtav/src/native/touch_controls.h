@@ -23,7 +23,7 @@ bool Visible();
 float MenuButtonBottom(float h);
 
 // Debug command "pad <hex buttons> <ms>": hold these XInput buttons for ms (needs the overlay on).
-void DebugPress(uint16_t buttons, int ms);
+void DebugPress(uint32_t buttons, int ms);  // bit 16: left trigger (aim)
 
 // Draws the controls into the overlay (swap chain size w x h pixels).
 void Draw(ImDrawList* list, float w, float h);

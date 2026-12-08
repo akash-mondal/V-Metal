@@ -102,6 +102,10 @@ class Backend {
   void SetHudlessForHdr(bool on);
   // This frame drew the 3D world (its camera was found): not a logo, video or loading screen.
   bool SceneThisFrame() const;
+  // Widescreen: this frame drew a 16:9-only full-screen layer (a sniper scope's mask, a Scaleform
+  // movie's full-stage backdrop: the phone's web pages, save prompts), which leaves the sides of a
+  // wider screen showing the world: the presenter covers them with black bars.
+  bool Overlay169ThisFrame() const;
 
   // Ambient bars: shrinks `descriptor` into a tiny target of the backend's (binding its framebuffer:
   // the caller binds its own again) and returns that target's descriptor, 0 when unavailable;

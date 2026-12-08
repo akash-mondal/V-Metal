@@ -226,6 +226,8 @@ set(GTAV_MENU_HLSL ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/native_menu.hl
 set(GTAV_TAA_HLSL ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/native_taa.hlsl)
 set(GTAV_GSR2_HLSL ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/native_gsr2.hlsl)
 set(GTAV_CMAA2_HLSL ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/native_cmaa2.hlsl)
+set(GTAV_LS_HLSL ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/native_lightshadow.hlsl)
+set(GTAV_DEPTHUP_HLSL ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/native_depthup.hlsl)
 # Optional: copy prebuilt headers from GTAV_PREBUILT_NATIVE_SHADERS instead of running dxc.
 set(GTAV_PREBUILT_NATIVE_SHADERS "" CACHE PATH "Directory of prebuilt native shader headers (skips dxc)")
 if(GTAV_PREBUILT_NATIVE_SHADERS)
@@ -298,7 +300,15 @@ add_custom_command(
     COMMAND ${GTAV_DXC}
             -T cs_6_0 -E DeferredColorApply2x2CS -spirv -fspv-target-env=vulkan1.1 -Vn g_native_cmaa2_apply_cs
             -Fh ${GTAV_NATIVE_SHADER_DIR}/native_cmaa2_apply_cs.h ${GTAV_CMAA2_HLSL}
+    COMMAND ${GTAV_DXC}
+            -T ps_6_0 -E PSLightShadow -spirv -fspv-target-env=vulkan1.1 -Vn g_native_lightshadow_ps
+            -Fh ${GTAV_NATIVE_SHADER_DIR}/native_lightshadow_ps.h ${GTAV_LS_HLSL}
+    COMMAND ${GTAV_DXC}
+            -T ps_6_0 -E PSDepthUp -spirv -fspv-target-env=vulkan1.1 -Vn g_native_depthup_ps
+            -Fh ${GTAV_NATIVE_SHADER_DIR}/native_depthup_ps.h ${GTAV_DEPTHUP_HLSL}
     COMMAND ${CMAKE_COMMAND} -E echo "#pragma once" > ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
+    COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_lightshadow_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
+    COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_depthup_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_digits_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_diag_flat_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_alpha_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
@@ -321,7 +331,7 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_menu_vs.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     COMMAND ${CMAKE_COMMAND} -E echo "#include \"native_menu_ps.h\"" >> ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h
     DEPENDS ${GTAV_BLIT_HLSL} ${GTAV_RECTLIST_HLSL} ${GTAV_MEMORY_HLSL} ${GTAV_MENU_HLSL} ${GTAV_TAA_HLSL} ${GTAV_GSR2_HLSL}
-            ${GTAV_CMAA2_HLSL} ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/cmaa2.hlsli
+            ${GTAV_CMAA2_HLSL} ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/cmaa2.hlsli ${GTAV_LS_HLSL} ${GTAV_DEPTHUP_HLSL}
     VERBATIM)
 add_custom_target(gtav_native_shaders DEPENDS ${GTAV_NATIVE_SHADER_DIR}/native_blit_shaders.h)
 add_dependencies(gtav gtav_native_shaders)

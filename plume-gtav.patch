@@ -142,7 +142,7 @@ index 803dbdc..b15a280 100644
          capabilities.preferHDR = description.dedicatedVideoMemory > (512 * 1024 * 1024);
          capabilities.samplerMirrorClampToEdge = true;
 diff --git a/plume_metal.cpp b/plume_metal.cpp
-index 2f9ab2a..cdb49e5 100644
+index 2f9ab2a..e9651f3 100644
 --- a/plume_metal.cpp
 +++ b/plume_metal.cpp
 @@ -9,12 +9,14 @@
@@ -160,10 +160,19 @@ index 2f9ab2a..cdb49e5 100644
  #include <mutex>
  
  #include "plume_metal.h"
-@@ -25,6 +27,17 @@ extern "C" {
+@@ -25,6 +27,26 @@ extern "C" {
  }
  
  namespace plume {
++    // gtav: render pass counters (plume_vulkan.cpp defines them; the Metal path counted nothing),
++    // and the attachment bytes each pass loads from and stores to memory: on a tile GPU those
++    // loads and stores are the frame's main memory traffic.
++    extern std::atomic<uint32_t> g_statRenderPasses;
++    std::atomic<uint64_t> g_statPassLoadBytes{0}, g_statPassStoreBytes{0};
++    static uint64_t AttachmentBytes(const MetalAttachment &a) {
++        const uint32_t samples = std::max<uint32_t>(1, uint32_t(a.sampleCount));
++        return uint64_t(a.width) * a.height * std::max<uint32_t>(1, a.depth) * samples * RenderFormatSize(a.format);
++    }
 +    // gtav: texture views Metal could not make as asked (see MetalTextureView), for the backend's log.
 +    std::atomic<uint32_t> g_refusedTextureViews{0};
 +    // gtav: when each presented frame reached the screen (CACurrentMediaTime seconds; 0: dropped),
@@ -178,7 +187,7 @@ index 2f9ab2a..cdb49e5 100644
      // MARK: - Constants
  
      static constexpr size_t MAX_DRAWABLES = 3;
-@@ -256,10 +269,6 @@ namespace plume {
+@@ -256,10 +278,6 @@ namespace plume {
                      return RenderFormat::R8_SNORM;
                  case MTL::PixelFormatR8Sint:
                      return RenderFormat::R8_SINT;
@@ -189,7 +198,7 @@ index 2f9ab2a..cdb49e5 100644
                  // Block compressed formats
                  case MTL::PixelFormatBC1_RGBA:
                      return RenderFormat::BC1_UNORM;
-@@ -405,10 +414,6 @@ namespace plume {
+@@ -405,10 +423,6 @@ namespace plume {
                  return MTL::PixelFormatR8Snorm;
              case RenderFormat::R8_SINT:
                  return MTL::PixelFormatR8Sint;
@@ -200,7 +209,7 @@ index 2f9ab2a..cdb49e5 100644
              // Block compressed formats
             case RenderFormat::BC1_TYPELESS:
                 return MTL::PixelFormatBC1_RGBA;
-@@ -1101,7 +1106,9 @@ namespace plume {
+@@ -1101,7 +1115,9 @@ namespace plume {
              MTL::ArgumentDescriptor *argumentDesc = MTL::ArgumentDescriptor::alloc()->init();
              argumentDesc->setDataType(mapDataType(lastRange.type));
              argumentDesc->setIndex(lastRange.binding);
@@ -211,7 +220,7 @@ index 2f9ab2a..cdb49e5 100644
  
              if (lastRange.type == RenderDescriptorRangeType::TEXTURE) {
                  argumentDesc->setTextureType(MTL::TextureType2D);
-@@ -1156,8 +1163,7 @@ namespace plume {
+@@ -1156,8 +1172,7 @@ namespace plume {
  
      MetalBuffer::~MetalBuffer() {
          MetalAutoreleasePool releasePool;
@@ -221,7 +230,7 @@ index 2f9ab2a..cdb49e5 100644
      }
  
      void* MetalBuffer::map(uint32_t subresource, const RenderRange* readRange) {
-@@ -1260,8 +1266,7 @@ namespace plume {
+@@ -1260,8 +1275,7 @@ namespace plume {
  
      MetalTexture::~MetalTexture() {
          MetalAutoreleasePool releasePool;
@@ -231,7 +240,7 @@ index 2f9ab2a..cdb49e5 100644
      }
  
      std::unique_ptr<RenderTextureView> MetalTexture::createTextureView(const RenderTextureViewDesc &desc) const {
-@@ -1279,6 +1284,23 @@ namespace plume {
+@@ -1279,6 +1293,23 @@ namespace plume {
          return lhs == static_cast<RenderTextureDimension>(rhs);
      }
  
@@ -255,7 +264,7 @@ index 2f9ab2a..cdb49e5 100644
      MetalTextureView::MetalTextureView(const MetalTexture *texture, const RenderTextureViewDesc &desc) {
          assert(texture != nullptr);
  
-@@ -1286,14 +1308,47 @@ namespace plume {
+@@ -1286,14 +1317,47 @@ namespace plume {
          this->parentTexture = texture;
          this->desc = desc;
  
@@ -309,7 +318,7 @@ index 2f9ab2a..cdb49e5 100644
              mapTextureSwizzleChannels(desc.componentMapping)
          );
      }
-@@ -1350,13 +1405,64 @@ namespace plume {
+@@ -1350,13 +1414,64 @@ namespace plume {
          functionName->retain();
  
          NS::Error *error = nullptr;
@@ -375,7 +384,7 @@ index 2f9ab2a..cdb49e5 100644
      }
  
      MetalShader::~MetalShader() {
-@@ -1386,7 +1492,8 @@ namespace plume {
+@@ -1386,7 +1501,8 @@ namespace plume {
          if (specConstants != nullptr) {
              for (uint32_t i = 0; i < specConstantsCount; i++) {
                  const RenderSpecConstant &specConstant = specConstants[i];
@@ -385,7 +394,7 @@ index 2f9ab2a..cdb49e5 100644
              }
          }
          NS::Error *error = nullptr;
-@@ -1419,8 +1526,8 @@ namespace plume {
+@@ -1419,8 +1535,8 @@ namespace plume {
          descriptor->setSAddressMode(mapSamplerAddressMode(desc.addressU));
          descriptor->setTAddressMode(mapSamplerAddressMode(desc.addressV));
          descriptor->setRAddressMode(mapSamplerAddressMode(desc.addressW));
@@ -396,7 +405,7 @@ index 2f9ab2a..cdb49e5 100644
          descriptor->setLodMinClamp(desc.minLOD);
          descriptor->setLodMaxClamp(desc.maxLOD);
          descriptor->setBorderColor(mapSamplerBorderColor(desc.borderColor));
-@@ -1541,6 +1648,9 @@ namespace plume {
+@@ -1541,6 +1657,9 @@ namespace plume {
          for (uint32_t i = 0; i < desc.inputElementsCount; i++) {
              const RenderInputElement &inputElement = desc.inputElements[i];
              assert(inputElement.slotIndex < MAX_VERTEX_BUFFER_BINDINGS && "Vertex attribute slot index out of range.");
@@ -406,7 +415,7 @@ index 2f9ab2a..cdb49e5 100644
  
              MTL::VertexAttributeDescriptor *attributeDescriptor = vertexDescriptor->attributes()->object(inputElement.location);
              attributeDescriptor->setOffset(inputElement.alignedByteOffset);
-@@ -1582,7 +1692,8 @@ namespace plume {
+@@ -1582,7 +1701,8 @@ namespace plume {
          MTL::StencilDescriptor *backFaceStencilDescriptor = nullptr;
  
          if (desc.depthTargetFormat != RenderFormat::UNKNOWN) {
@@ -416,7 +425,7 @@ index 2f9ab2a..cdb49e5 100644
              depthStencilDescriptor->setDepthCompareFunction(desc.depthEnabled ? mapCompareFunction(desc.depthFunction) : MTL::CompareFunctionAlways);
  
              if (desc.stencilEnabled) {
-@@ -1627,6 +1738,7 @@ namespace plume {
+@@ -1627,6 +1747,7 @@ namespace plume {
  
          if (error != nullptr) {
              fprintf(stderr, "MTLDevice newRenderPipelineState: failed with error %s.\n", error->localizedDescription()->utf8String());
@@ -424,7 +433,7 @@ index 2f9ab2a..cdb49e5 100644
              return;
          }
  
-@@ -1967,11 +2079,27 @@ namespace plume {
+@@ -1967,11 +2088,27 @@ namespace plume {
          // According to Apple, presenting via scheduled handler is more performant than using the presentDrawable method.
          // We grab the underlying drawable because we might've acquired a new one by now and the old one would have been released.
          CA::MetalDrawable *drawableMtl = drawable.mtl->retain();
@@ -454,7 +463,15 @@ index 2f9ab2a..cdb49e5 100644
              currentAvailableDrawableIndex = (currentAvailableDrawableIndex + 1) % MAX_DRAWABLES;
              drawableMtl->release();
  
-@@ -2237,6 +2365,46 @@ namespace plume {
+@@ -2128,6 +2265,7 @@ namespace plume {
+         MetalAutoreleasePool releasePool;
+         colorAttachments.reserve(desc.colorAttachmentsCount);
+         depthAttachmentReadOnly = desc.depthAttachmentReadOnly;
++        colorDiscard = desc.colorDiscard;
+ 
+         const MetalTexture *firstTexture = nullptr;
+ 
+@@ -2237,6 +2375,50 @@ namespace plume {
          return uint32_t(results.size());
      }
  
@@ -462,7 +479,8 @@ index 2f9ab2a..cdb49e5 100644
 +
 +    MetalOcclusionQueryPool::MetalOcclusionQueryPool(MetalDevice *device, uint32_t queryCount) {
 +        MetalAutoreleasePool releasePool;
-+        buffer = device->mtl->newBuffer(uint64_t(queryCount) * kSegments * sizeof(uint64_t), MTL::ResourceStorageModeShared);
++        buffer = device->mtl->newBuffer((uint64_t(queryCount) * kSegments + 1) * sizeof(uint64_t), MTL::ResourceStorageModeShared);
++        memset(buffer->contents(), 0, buffer->length());
 +        segmentCounts.resize(queryCount, 0);
 +        results.resize(queryCount, 0);
 +    }
@@ -473,14 +491,16 @@ index 2f9ab2a..cdb49e5 100644
 +    }
 +
 +    void MetalOcclusionQueryPool::queryResults() {
-+        const uint64_t *samples = static_cast<const uint64_t *>(buffer->contents());
-+        for (size_t i = 0; i < results.size(); i++) {
++        uint64_t *samples = static_cast<uint64_t *>(buffer->contents());
++        const size_t rows = std::min<size_t>(rowsUsed.load(std::memory_order_relaxed), results.size());
++        for (size_t i = 0; i < rows; i++) {
 +            uint64_t sum = 0;
-+            for (uint32_t j = 0; j < segmentCounts[i]; j++) {
++            for (uint32_t j = 0; j < kSegments; j++) {
 +                sum += samples[i * kSegments + j];
 +            }
 +            results[i] = sum;
 +        }
++        memset(samples, 0, rows * kSegments * sizeof(uint64_t));
 +    }
 +
 +    const uint64_t *MetalOcclusionQueryPool::getResults() const {
@@ -492,6 +512,7 @@ index 2f9ab2a..cdb49e5 100644
 +    }
 +
 +    uint64_t MetalOcclusionQueryPool::nextSegmentOffset(uint32_t queryIndex) {
++        if (queryIndex >= rowsUsed.load(std::memory_order_relaxed)) rowsUsed.store(queryIndex + 1, std::memory_order_relaxed);
 +        uint32_t &count = segmentCounts[queryIndex];
 +        const uint32_t segment = std::min(count, kSegments - 1);
 +        count = std::min(count + 1, kSegments);
@@ -501,7 +522,7 @@ index 2f9ab2a..cdb49e5 100644
      // MetalCommandList
  
      MetalCommandList::MetalCommandList(const MetalCommandQueue *queue) {
-@@ -2301,6 +2469,10 @@ namespace plume {
+@@ -2301,6 +2483,10 @@ namespace plume {
      }
  
      void MetalCommandList::commit() {
@@ -512,7 +533,7 @@ index 2f9ab2a..cdb49e5 100644
          mtl->commit();
          mtl->release();
          mtl = nullptr;
-@@ -2500,6 +2672,10 @@ namespace plume {
+@@ -2500,6 +2686,10 @@ namespace plume {
          assert(activeGraphicsPipelineLayout != nullptr);
  
          MetalAutoreleasePool releasePool;
@@ -523,7 +544,7 @@ index 2f9ab2a..cdb49e5 100644
          checkActiveRenderEncoder();
          checkForUpdatesInGraphicsState();
  
-@@ -2510,6 +2686,9 @@ namespace plume {
+@@ -2510,6 +2700,9 @@ namespace plume {
          assert(activeGraphicsPipelineLayout != nullptr);
  
          MetalAutoreleasePool releasePool;
@@ -533,7 +554,18 @@ index 2f9ab2a..cdb49e5 100644
          checkActiveRenderEncoder();
          checkForUpdatesInGraphicsState();
  
-@@ -2773,6 +2952,21 @@ namespace plume {
+@@ -2753,8 +2946,10 @@ namespace plume {
+             const size_t totalAttachments = interfaceFramebuffer->colorAttachments.size() + 2;
+             pendingClears.initialAction.resize(totalAttachments, MTL::LoadActionLoad);
+             pendingClears.clearValues.resize(totalAttachments);
++            discardOnFirstPass = interfaceFramebuffer->colorDiscard;
+         } else {
+             targetFramebuffer = nullptr;
++            discardOnFirstPass = false;
+         }
+     }
+ 
+@@ -2773,6 +2968,21 @@ namespace plume {
          activeRenderEncoder->setDepthBias(0.0f, 0.0f, 0.0f);
      }
  
@@ -555,7 +587,7 @@ index 2f9ab2a..cdb49e5 100644
      void MetalCommandList::handlePendingClears() {
          if (!pendingClears.active) {
              return;
-@@ -2867,8 +3061,7 @@ namespace plume {
+@@ -2867,8 +3077,7 @@ namespace plume {
          activeRenderEncoder->popDebugGroup();
  
          // Restore previous state if we had one
@@ -565,7 +597,7 @@ index 2f9ab2a..cdb49e5 100644
      }
  
      void MetalCommandList::clearDepthStencil(const bool clearDepth, const bool clearStencil, const float depthValue, const uint32_t stencilValue, const RenderRect *clearRects, const uint32_t clearRectsCount) {
-@@ -2960,14 +3153,16 @@ namespace plume {
+@@ -2960,14 +3169,16 @@ namespace plume {
                  clearDepths[j] = depthValue;
              }
              activeRenderEncoder->setFragmentBytes(clearDepths, alignUp(sizeof(float) * rectCount), 0);
@@ -584,7 +616,7 @@ index 2f9ab2a..cdb49e5 100644
          }
      }
  
-@@ -3238,7 +3433,47 @@ namespace plume {
+@@ -3238,7 +3449,48 @@ namespace plume {
  
      void MetalCommandList::resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) {
          assert(queryPool != nullptr);
@@ -627,13 +659,46 @@ index 2f9ab2a..cdb49e5 100644
 +            return;
 +        }
 +        if (activeRenderEncoder != nullptr && activeRenderVisibilityBuffer == activeOcclusionPool->buffer) {
-+            activeRenderEncoder->setVisibilityResultMode(MTL::VisibilityResultModeDisabled, 0);
++            // (not offset 0: that is query 0's first slot, and the pass's end wrote it, the ocean read 0)
++            activeRenderEncoder->setVisibilityResultMode(MTL::VisibilityResultModeDisabled, activeOcclusionPool->scratchOffset());
 +        }
 +        activeOcclusionPool = nullptr;
      }
  
      void MetalCommandList::writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) {
-@@ -3416,7 +3651,13 @@ namespace plume {
+@@ -3387,10 +3639,18 @@ namespace plume {
+             // target frame buffer & sample positions affect the descriptor
+             MTL::RenderPassDescriptor *renderDescriptor = MTL::RenderPassDescriptor::renderPassDescriptor();
+ 
++            g_statRenderPasses++;
+             for (uint32_t i = 0; i < targetFramebuffer->colorAttachments.size(); i++) {
+                 MTL::RenderPassColorAttachmentDescriptor *colorAttachment = renderDescriptor->colorAttachments()->object(i);
+                 colorAttachment->setTexture(targetFramebuffer->colorAttachments[i].getTexture());
+-                colorAttachment->setLoadAction(pendingClears.initialAction[i]);
++                // gtav: a framebuffer made for a full overwrite (RenderFramebufferDesc::colorDiscard)
++                // skips reading the old contents into tile memory, for its first pass only.
++                MTL::LoadAction load = pendingClears.initialAction[i];
++                if (load == MTL::LoadActionLoad && discardOnFirstPass) load = MTL::LoadActionDontCare;
++                colorAttachment->setLoadAction(load);
++                const uint64_t bytes = AttachmentBytes(targetFramebuffer->colorAttachments[i]);
++                if (load == MTL::LoadActionLoad) g_statPassLoadBytes += bytes;
++                g_statPassStoreBytes += bytes;
+                 colorAttachment->setClearColor(mapClearColor(pendingClears.clearValues[i].color));
+                 colorAttachment->setStoreAction(MTL::StoreActionStore);
+             }
+@@ -3400,6 +3660,11 @@ namespace plume {
+                 MTL::RenderPassDepthAttachmentDescriptor *depthAttachment = renderDescriptor->depthAttachment();
+                 depthAttachment->setTexture(targetFramebuffer->depthAttachment.getTexture());
+                 depthAttachment->setLoadAction(pendingClears.initialAction[depthIndex]);
++                {
++                    const uint64_t bytes = AttachmentBytes(targetFramebuffer->depthAttachment);
++                    if (pendingClears.initialAction[depthIndex] == MTL::LoadActionLoad) g_statPassLoadBytes += bytes;
++                    g_statPassStoreBytes += bytes;
++                }
+                 depthAttachment->setClearDepth(pendingClears.clearValues[depthIndex].depth);
+                 depthAttachment->setStoreAction(MTL::StoreActionStore);
+ 
+@@ -3416,7 +3681,13 @@ namespace plume {
                  renderDescriptor->setSamplePositions(targetFramebuffer->samplePositions, targetFramebuffer->sampleCount);
              }
  
@@ -647,7 +712,15 @@ index 2f9ab2a..cdb49e5 100644
              activeRenderEncoder->setLabel(MTLSTR("Graphics Render Encoder"));
  
              barrierWait(MetalBarrierStage::GRAPHICS, activeRenderEncoder);
-@@ -3729,17 +3970,25 @@ namespace plume {
+@@ -3424,6 +3695,7 @@ namespace plume {
+             activeRenderEncoder->retain();
+ 
+             startedEncoding = true;
++            discardOnFirstPass = false;
+ 
+             // Reset pending clears since we've now handled them
+             if (pendingClears.active) {
+@@ -3729,17 +4001,25 @@ namespace plume {
  
          // Create a new command buffer to encode the wait semaphores into
          MetalAutoreleasePool releasePool;
@@ -681,7 +754,7 @@ index 2f9ab2a..cdb49e5 100644
          // Commit all command lists except the last one
  
          for (uint32_t i = 0; i < commandListCount - 1; i++) {
-@@ -3887,7 +4136,6 @@ namespace plume {
+@@ -3887,7 +4167,6 @@ namespace plume {
          capabilities.uma = mtl->hasUnifiedMemory();
          capabilities.gpuUploadHeap = capabilities.uma;
          capabilities.queryPools = timestampCounterSet != nullptr;
@@ -689,7 +762,7 @@ index 2f9ab2a..cdb49e5 100644
          capabilities.samplerMirrorClampToEdge = true;
  
  #if PLUME_IOS
-@@ -4001,6 +4249,10 @@ namespace plume {
+@@ -4001,6 +4280,10 @@ namespace plume {
          return std::make_unique<MetalFramebuffer>(this, desc);
      }
  
@@ -700,7 +773,7 @@ index 2f9ab2a..cdb49e5 100644
      std::unique_ptr<RenderQueryPool> MetalDevice::createQueryPool(uint32_t queryCount) {
          return std::make_unique<MetalQueryPool>(this, queryCount);
      }
-@@ -4222,9 +4474,10 @@ namespace plume {
+@@ -4222,9 +4505,10 @@ namespace plume {
              std::lock_guard lock(resourcesMutex);
              if (residencySet != nullptr) {
                  residencySet->addAllocation(resource);
@@ -712,7 +785,7 @@ index 2f9ab2a..cdb49e5 100644
                  gpuAddressableResources.push_back(resource);
              }
          }
-@@ -4238,14 +4491,52 @@ namespace plume {
+@@ -4238,14 +4522,52 @@ namespace plume {
                  residencySet->commit();
              }
              if (addressable) {
@@ -769,7 +842,7 @@ index 2f9ab2a..cdb49e5 100644
  
      MetalInterface::MetalInterface() {
 diff --git a/plume_metal.h b/plume_metal.h
-index 59ae129..cb9c57d 100644
+index 59ae129..7c7d994 100644
 --- a/plume_metal.h
 +++ b/plume_metal.h
 @@ -203,6 +203,7 @@ namespace plume {
@@ -789,17 +862,29 @@ index 59ae129..cb9c57d 100644
          void setVsyncEnabled(bool vsyncEnabled) override;
          bool isVsyncEnabled() const override;
          uint32_t getWidth() const override;
-@@ -306,6 +309,24 @@ namespace plume {
+@@ -279,6 +282,7 @@ namespace plume {
+ 
+     struct MetalFramebuffer : RenderFramebuffer {
+         bool depthAttachmentReadOnly = false;
++        bool colorDiscard = false;  // the first pass after binding does not load the colour contents
+         uint32_t width = 0;
+         uint32_t height = 0;
+         std::vector<MetalAttachment> colorAttachments;
+@@ -306,6 +310,28 @@ namespace plume {
          virtual uint32_t getCount() const override;
      };
  
 +    // gtav: occlusion queries. Metal counts a render pass's passing samples into one slot of a
 +    // visibility result buffer; a query may span several render passes, so each query has
-+    // kSegments slots (one per pass it covers) and its result is their sum.
++    // kSegments slots (one per pass it covers) and its result is the sum of all of them: the read
++    // zeroes the slots it summed (the segment counts can already belong to the next recording of
++    // the pool, GTA V's ocean query read 0 when its count was in its third slot).
 +    struct MetalOcclusionQueryPool : RenderQueryPool {
 +        static constexpr uint32_t kSegments = 8;
 +        MTL::Buffer *buffer = nullptr;
 +        std::vector<uint32_t> segmentCounts;
++        std::atomic<uint32_t> rowsUsed{0};  // queries [0, rowsUsed) were ever counted into
++        uint64_t scratchOffset() const { return uint64_t(segmentCounts.size()) * kSegments * sizeof(uint64_t); }  // a slot after them all
 +        std::vector<uint64_t> results;
 +
 +        MetalOcclusionQueryPool(MetalDevice *device, uint32_t queryCount);
@@ -814,9 +899,11 @@ index 59ae129..cb9c57d 100644
      enum MetalBarrierStage {
          GRAPHICS = 0,
          COMPUTE,
-@@ -353,6 +374,9 @@ namespace plume {
+@@ -352,7 +378,11 @@ namespace plume {
+         MTL::CommandBuffer *mtl = nullptr;
          EncoderType activeType = EncoderType::None;
          bool startedEncoding = false;
++        bool discardOnFirstPass = false;  // gtav: the bound framebuffer's colorDiscard, until its first pass
          MTL::RenderCommandEncoder *activeRenderEncoder = nullptr;
 +        MTL::Buffer *activeRenderVisibilityBuffer = nullptr; // gtav: the active render encoder's
 +        MetalOcclusionQueryPool *activeOcclusionPool = nullptr;
@@ -824,7 +911,7 @@ index 59ae129..cb9c57d 100644
          MTL::ComputeCommandEncoder *activeComputeEncoder = nullptr;
          MTL::BlitCommandEncoder *activeBlitEncoder = nullptr;
          MTL::ComputeCommandEncoder *activeResolveComputeEncoder = nullptr;
-@@ -494,6 +518,9 @@ namespace plume {
+@@ -494,6 +524,9 @@ namespace plume {
          void discardTexture(const RenderTexture* texture) override;
          void resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) override;
          void writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) override;
@@ -834,7 +921,7 @@ index 59ae129..cb9c57d 100644
          void endOtherEncoders(EncoderType type);
          void checkActiveComputeEncoder();
          void endActiveComputeEncoder();
-@@ -506,6 +533,7 @@ namespace plume {
+@@ -506,6 +539,7 @@ namespace plume {
          void prepareClearVertices(const RenderRect& rect, simd::float2* outVertices);
          void checkForUpdatesInGraphicsState();
          void setCommonClearState() const;
@@ -842,7 +929,7 @@ index 59ae129..cb9c57d 100644
          void handlePendingClears();
  
          void barrierWait(MetalBarrierStage stage, MTL::RenderCommandEncoder* encoder);
-@@ -635,8 +663,10 @@ namespace plume {
+@@ -635,8 +669,10 @@ namespace plume {
          RenderShaderFormat format = RenderShaderFormat::UNKNOWN;
          MTL::Library *library = nullptr;
          NS::String *debugName = nullptr;
@@ -853,7 +940,7 @@ index 59ae129..cb9c57d 100644
          ~MetalShader() override;
          virtual void setName(const std::string &name) override;
          MTL::Function* createFunction(const RenderSpecConstant *specConstants, uint32_t specConstantsCount) const;
-@@ -723,8 +753,18 @@ namespace plume {
+@@ -723,8 +759,18 @@ namespace plume {
  
          // Resource residency management
          std::vector<MTL::Resource*> gpuAddressableResources;
@@ -872,7 +959,7 @@ index 59ae129..cb9c57d 100644
  
          // Counter sets for query pools
          MTL::CounterSet* timestampCounterSet = nullptr;
-@@ -747,6 +787,7 @@ namespace plume {
+@@ -747,6 +793,7 @@ namespace plume {
          std::unique_ptr<RenderCommandSemaphore> createCommandSemaphore() override;
          std::unique_ptr<RenderFramebuffer> createFramebuffer(const RenderFramebufferDesc &desc) override;
          std::unique_ptr<RenderQueryPool> createQueryPool(uint32_t queryCount) override;

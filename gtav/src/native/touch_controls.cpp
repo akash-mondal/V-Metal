@@ -209,7 +209,10 @@ void Fill(X_INPUT_GAMEPAD* pad) {
       else rx = dx, ry = dy;
     }
   }
-  if (NowMs() < g_debug_until.load()) buttons |= uint16_t(g_debug_buttons.load());
+  if (NowMs() < g_debug_until.load()) {
+    buttons |= uint16_t(g_debug_buttons.load());
+    if (g_debug_buttons.load() & 0x10000) lt = 0xFF;
+  }
   pad->buttons = buttons;
   pad->left_trigger = lt;
   pad->right_trigger = rt;
@@ -276,7 +279,7 @@ class TouchDriver final : public InputDriver {
 
 }  // namespace
 
-void DebugPress(uint16_t buttons, int ms) {
+void DebugPress(uint32_t buttons, int ms) {
   g_debug_buttons = buttons;
   g_debug_until = NowMs() + ms;
   g_packet.fetch_add(1);

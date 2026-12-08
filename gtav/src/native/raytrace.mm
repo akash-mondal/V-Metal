@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -63,6 +64,8 @@ REXCVAR_DEFINE_INT32(gtav_rt_self_skip, 1, "GTAV",
                      "Ray tracing: a ped's or vehicle's own surface near a ray's start is skipped: 0 always, 1 from "
                      "inside (back faces), 2 front faces (at startup)");
 REXCVAR_DEFINE_BOOL(gtav_rt_cutout_solid, false, "GTAV", "Ray tracing (diagnostic): cut-outs without their alpha test");
+REXCVAR_DEFINE_BOOL(gtav_light_shadow_cache, true, "GTAV",
+                    "Light shadows: a still light's still casters drawn once (each frame adds only what moves)");
 REXCVAR_DEFINE_INT32(gtav_rt_debug, 0, "GTAV",
                      "Ray-traced sun shadows (diagnostic): 2 all shadowed, 3 a world-space checker, 4 the cascades "
                      "alone, 5 the ray-traced visibility alone (hybrid), 6 the distance to the sun's occluder, "
@@ -1333,7 +1336,7 @@ struct State {
 } g;
 
 void Init() {
-  g.device = MTLCreateSystemDefaultDevice();
+  if (!g.device) g.device = MTLCreateSystemDefaultDevice();
   if (!g.device || !g.device.supportsRaytracing) {
     REXLOG_INFO("[rt] no hardware ray tracing on this device: ray-traced shadows off");
     return;
@@ -1484,10 +1487,16 @@ bool Available() {
   return g.ok && REXCVAR_GET(gtav_rt_shadows);
 }
 
+// The world is captured (AddInstance, AddDynamic) for the ray tracing or the raster light shadows.
+std::atomic<bool> g_raster_capture{false};
+bool Capturing() {
+  return g_raster_capture.load(std::memory_order_relaxed) || (REXCVAR_GET(gtav_rt_shadows) && Available());
+}
+
 bool Hybrid() { return REXCVAR_GET(gtav_rt_hybrid); }
 
 void AddInstance(uint64_t key, const float w[16], const Material* material, const FillFn& fill) {
-  if (!Available()) return;
+  if (!Capturing()) return;
   std::lock_guard lock(g.mutex);
   // Once per mesh and placement (the G-buffer and the shadow cascades draw the same things).
   uint64_t h = key;
@@ -1557,7 +1566,7 @@ void SetCaster(bool caster) {
 
 void AddDynamic(uint64_t key, const float w[16], const Material* material, const std::vector<float>& positions,
                 const std::vector<uint32_t>& indices, const std::vector<float>* uvs) {
-  if (!Available() || positions.size() < 9 || indices.size() < 3) return;
+  if (!Capturing() || positions.size() < 9 || indices.size() < 3) return;
   std::lock_guard lock(g.mutex);
   DynMesh& dm = g.dynamic[key];
   if (dm.frame == g.frame) return;
@@ -2744,8 +2753,10 @@ void EndLights(plume::RenderCommandList* list) {
   g.light_saved_from = nil;
 }
 
+void RasterEndFrame();
 void EndFrame() {
-  if (!g.ok) return;
+  RasterEndFrame();
+  if (!g.ok || !REXCVAR_GET(gtav_rt_shadows)) return;
   std::lock_guard lock(g.mutex);
   g.dynamic_frame.clear();
   g.frame_lights.clear();
@@ -2805,6 +2816,566 @@ void EndFrame() {
         std::erase_if(g.instances, [&](const auto& e) { return e.second.mesh == gone; });
         g.pending_set.erase(it->first);
         if (it->second.blas) g.graveyard.push_back({g.frame, it->second.blas});
+        it = g.meshes.erase(it);
+      } else {
+        ++it;
+      }
+}
+
+// ---- Raster shadow maps for local lights (LightShadowJob) ----
+// No ray tracing: the captured world (static instances, skinned meshes) drawn from each chosen
+// light into a small R16F map of distance / range (min blended: the nearest caster, no depth
+// buffer), a spot as one frustum, a point light as six cube faces in a 3x2 grid.
+namespace {
+
+const char* kRasterSource = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+struct ShadowView {
+  float4 r, u, f;  // the view's basis (light space)
+  float4 p;        // x 1/tan(half angle), y near, z 1/range, w far
+};
+struct SOut {
+  float4 pos [[position]];
+  float3 rel;
+  float2 uv;
+};
+vertex SOut ShadowVS(uint vid [[vertex_id]], device const packed_float3* pos [[buffer(0)]],
+                     constant float4* xf [[buffer(1)]], constant ShadowView& v [[buffer(2)]],
+                     device const float2* uv [[buffer(3)]], constant uint& cut [[buffer(4)]]) {
+  const float3 p = float3(pos[vid]);
+  const float3 w = p.x * xf[0].xyz + p.y * xf[1].xyz + p.z * xf[2].xyz + xf[3].xyz;
+  const float x = dot(w, v.r.xyz), y = dot(w, v.u.xyz), z = dot(w, v.f.xyz);
+  SOut o;
+  o.pos = float4(x * v.p.x, y * v.p.x, (z - v.p.y) * v.p.w / (v.p.w - v.p.y), z);
+  o.rel = w;
+  o.uv = cut != 0 ? uv[vid] : float2(0.0);
+  return o;
+}
+fragment float4 ShadowPS(SOut i [[stage_in]], constant ShadowView& v [[buffer(2)]]) {
+  return float4(length(i.rel) * v.p.z, 0.0, 0.0, 0.0);
+}
+fragment float4 ShadowCutPS(SOut i [[stage_in]], constant ShadowView& v [[buffer(2)]],
+                            texture2d<float> t [[texture(0)]], constant float& ref [[buffer(5)]]) {
+  constexpr sampler s(address::repeat, filter::linear, mip_filter::linear);
+  if (t.sample(s, i.uv, level(1.0)).a < ref) discard_fragment();
+  return float4(length(i.rel) * v.p.z, 0.0, 0.0, 0.0);
+}
+
+struct FOut {
+  float4 pos [[position]];
+};
+vertex FOut FullVS(uint id [[vertex_id]]) {
+  const float2 uv = float2((id << 1) & 2, id & 2);
+  FOut o;
+  o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+  return o;
+}
+fragment float4 RestorePS(FOut i [[stage_in]], texture2d<float> saved [[texture(0)]]) {
+  return saved.read(uint2(i.pos.xy));
+}
+)";
+
+struct StaticCache {  // a still light's map of its still casters
+  id<MTLTexture> tex = nil;
+  double pos[3] = {};
+  float dir[3] = {}, range = 0, tan_half = 0;
+  bool cube = false, valid = false;
+  uint64_t pose_frame = 0;
+  std::unordered_set<uint64_t> keys;  // the still casters drawn into it (mesh, place, faces)
+};
+
+struct RasterState {
+  std::once_flag init;
+  bool ok = false;
+  id<MTLLibrary> library = nil;
+  id<MTLRenderPipelineState> solid = nil, cut = nil;
+  std::unordered_map<uint64_t, id<MTLRenderPipelineState>> restore;  // by pixel format
+  std::unordered_map<uint64_t, id<MTLTexture>> saved;  // light targets' copies (SavedFor)
+  std::unordered_map<void*, StaticCache> caches;        // by the light's map
+  uint32_t idle_frames = 0;                             // frames without capture (RasterEndFrame)
+  id<MTLDepthStencilState> depth_state = nil;
+  std::unordered_map<uint64_t, id<MTLTexture>> depths;  // the maps' depth buffers (memoryless) by size
+  uint64_t cache_builds = 0, cache_hits = 0;
+  // (stats, per 300 frames)
+  uint64_t frames = 0, lights = 0, views = 0, draws = 0, dyn_draws = 0, tris = 0;
+  double cpu_ms = 0;
+  id<MTLCounterSampleBuffer> timers[kSlots] = {};
+  std::mutex timing_mutex;
+  double gpu_ns = 0, tick_ns = 1.0;
+  uint32_t gpu_frames = 0;
+} rs_;
+
+void RasterInit() {
+  if (!g.device) g.device = MTLCreateSystemDefaultDevice();
+  if (!g.device) return;
+  NSError* error = nil;
+  MTLCompileOptions* options = [MTLCompileOptions new];
+  options.languageVersion = MTLLanguageVersion2_4;
+  rs_.library = [g.device newLibraryWithSource:[NSString stringWithUTF8String:kRasterSource] options:options error:&error];
+  if (!rs_.library) {
+    REXLOG_ERROR("[ls] shaders failed to compile: {}", error ? error.localizedDescription.UTF8String : "?");
+    return;
+  }
+  for (int cut = 0; cut < 2; cut++) {
+    MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [rs_.library newFunctionWithName:@"ShadowVS"];
+    d.fragmentFunction = [rs_.library newFunctionWithName:cut ? @"ShadowCutPS" : @"ShadowPS"];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatR16Float;
+    d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;  // (hidden fragments skipped; min keeps it exact)
+    d.colorAttachments[0].blendingEnabled = YES;
+    d.colorAttachments[0].rgbBlendOperation = MTLBlendOperationMin;
+    d.colorAttachments[0].alphaBlendOperation = MTLBlendOperationMin;
+    d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+    d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+    d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+    (cut ? rs_.cut : rs_.solid) = [g.device newRenderPipelineStateWithDescriptor:d error:&error];
+  }
+  {
+    MTLDepthStencilDescriptor* ds = [MTLDepthStencilDescriptor new];
+    ds.depthCompareFunction = MTLCompareFunctionLessEqual;
+    ds.depthWriteEnabled = YES;
+    rs_.depth_state = [g.device newDepthStencilStateWithDescriptor:ds];
+  }
+  if (!rs_.solid || !rs_.cut || !rs_.depth_state) {
+    REXLOG_ERROR("[ls] pipelines failed: {}", error ? error.localizedDescription.UTF8String : "?");
+    return;
+  }
+  if ([g.device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+    for (id<MTLCounterSet> set in g.device.counterSets) {
+      if (![set.name isEqualToString:MTLCommonCounterSetTimestamp]) continue;
+      MTLCounterSampleBufferDescriptor* d = [MTLCounterSampleBufferDescriptor new];
+      d.counterSet = set;
+      d.sampleCount = 128;
+      d.storageMode = MTLStorageModeShared;
+      for (uint32_t i = 0; i < kSlots; i++) rs_.timers[i] = [g.device newCounterSampleBufferWithDescriptor:d error:nil];
+    }
+    MTLTimestamp c0, g0, c1, g1;
+    [g.device sampleTimestamps:&c0 gpuTimestamp:&g0];
+    usleep(5000);
+    [g.device sampleTimestamps:&c1 gpuTimestamp:&g1];
+    if (g1 > g0) rs_.tick_ns = double(c1 - c0) / double(g1 - g0);
+  }
+  rs_.ok = true;
+  REXLOG_INFO("[ls] raster light shadows ready on {}", g.device.name.UTF8String);
+}
+
+// A view's basis from its forward axis (the same in the visibility shader, native_lightshadow.hlsl).
+void Basis(const float f_in[3], float r[3], float u[3], float f[3]) {
+  float n = std::sqrt(f_in[0] * f_in[0] + f_in[1] * f_in[1] + f_in[2] * f_in[2]);
+  if (!(n > 1e-6f)) n = 1.0f;
+  for (int k = 0; k < 3; k++) f[k] = f_in[k] / n;
+  const float a[3] = {0.0f, std::fabs(f[2]) < 0.9f ? 0.0f : 1.0f, std::fabs(f[2]) < 0.9f ? 1.0f : 0.0f};
+  // r = normalize(cross(a, f)), u = cross(f, r)
+  r[0] = a[1] * f[2] - a[2] * f[1], r[1] = a[2] * f[0] - a[0] * f[2], r[2] = a[0] * f[1] - a[1] * f[0];
+  const float rn = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+  for (int k = 0; k < 3; k++) r[k] /= rn;
+  u[0] = f[1] * r[2] - f[2] * r[1], u[1] = f[2] * r[0] - f[0] * r[2], u[2] = f[0] * r[1] - f[1] * r[0];
+}
+
+struct GpuView {
+  float r[4], u[4], f[4], p[4];
+};
+
+}  // namespace
+
+bool RasterReady() {
+  std::call_once(rs_.init, RasterInit);
+  return rs_.ok;
+}
+
+void SetRasterCapture(bool on) { g_raster_capture.store(on && RasterReady(), std::memory_order_relaxed); }
+
+void RenderLightShadows(plume::RenderCommandList* list, const LightShadowJob& job) {
+  if (!RasterReady() || job.lights.empty()) return;
+  id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
+  if (!cb) return;
+  const auto t0 = std::chrono::steady_clock::now();
+  std::lock_guard lock(g.mutex);
+  const uint32_t slot = uint32_t(job.frame % kSlots);
+  // The lights' reach: what lies outside every light's sphere is left out at once.
+  double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
+  for (const auto& l : job.lights)
+    for (int k = 0; k < 3; k++) lo[k] = std::min(lo[k], l.pos[k] - l.range), hi[k] = std::max(hi[k], l.pos[k] + l.range);
+  struct Cand {
+    Mesh* mesh;
+    const float* m;     // 4 columns of xyz
+    float center[3], radius;
+    id<MTLBuffer> vertices;
+  };
+  std::vector<Cand> cands;
+  cands.reserve(1024);
+  for (auto it = g.instances.begin(); it != g.instances.end();) {
+    Instance& inst = it->second;
+    // Kept while out of view (casters behind the camera); dropped once in view and not drawn for a
+    // few frames (gone, moved, a lower detail), or unseen for long.
+    const uint64_t age = g.frame - inst.seen;
+    if (age > 2) {
+      bool in_view = true;
+      for (int k = 0; k < 4 && in_view; k++)
+        in_view = job.planes[k][0] * inst.center[0] + job.planes[k][1] * inst.center[1] + job.planes[k][2] * inst.center[2] +
+                      job.planes[k][3] > -inst.radius;
+      const bool moved = inst.mesh->drawn == g.frame && inst.mesh->placements <= 2;
+      if (in_view || moved || age > kKeepFrames) {
+        inst.mesh->placements--;
+        it = g.instances.erase(it);
+        continue;
+      }
+    }
+    ++it;
+    if (inst.mesh->glass || !inst.mesh->vertices || !inst.mesh->indices) continue;
+    bool out = false;
+    for (int k = 0; k < 3 && !out; k++) out = inst.center[k] + inst.radius < lo[k] || inst.center[k] - inst.radius > hi[k];
+    if (out) continue;
+    inst.mesh->last_frame = g.frame;
+    cands.push_back({inst.mesh, inst.m, {inst.center[0], inst.center[1], inst.center[2]}, inst.radius, inst.mesh->vertices});
+  }
+  const size_t statics = cands.size();
+  // Moving meshes (peds, vehicles): this frame's positions into the slot's buffer, their bounds.
+  for (DynMesh* dm : g.dynamic_frame) {
+    Mesh& m = dm->mesh;
+    if (m.failed || m.glass || !m.indices || !dm->vertices[slot] || dm->positions.size() < 9) continue;
+    const float* t = dm->m + 9;
+    bool out = false;
+    for (int k = 0; k < 3 && !out; k++) out = t[k] + 8.0f < lo[k] || t[k] - 8.0f > hi[k];
+    if (out) continue;
+    std::memcpy(dm->vertices[slot].contents, dm->positions.data(), dm->positions.size() * 4);
+    float bl[3] = {1e30f, 1e30f, 1e30f}, bh[3] = {-1e30f, -1e30f, -1e30f};
+    const size_t n = dm->positions.size();
+    for (size_t i = 0; i + 2 < n; i += 3)
+      for (int k = 0; k < 3; k++) bl[k] = std::min(bl[k], dm->positions[i + k]), bh[k] = std::max(bh[k], dm->positions[i + k]);
+    float c[3], r2 = 0, scale = 0;
+    for (int k = 0; k < 3; k++) c[k] = (bl[k] + bh[k]) * 0.5f, r2 += (bh[k] - bl[k]) * (bh[k] - bl[k]) * 0.25f;
+    Cand cd{&m, dm->m, {}, 0, dm->vertices[slot]};
+    for (int r = 0; r < 3; r++) {
+      cd.center[r] = c[0] * dm->m[r] + c[1] * dm->m[3 + r] + c[2] * dm->m[6 + r] + dm->m[9 + r];
+      scale = std::max(scale, std::sqrt(dm->m[r * 3] * dm->m[r * 3] + dm->m[r * 3 + 1] * dm->m[r * 3 + 1] +
+                                        dm->m[r * 3 + 2] * dm->m[r * 3 + 2]));
+    }
+    cd.radius = std::sqrt(r2) * scale;
+    cands.push_back(cd);
+  }
+  id<MTLCounterSampleBuffer> timer = rs_.timers[slot];
+  uint32_t timed = 0;
+  // (each encoder stamped at its start and end; unused pairs are zeroed by the first stamp's absence)
+  auto stamp = [&](MTLRenderPassDescriptor* rp) {
+    if (timer && timed < 64) {
+      rp.sampleBufferAttachments[0].sampleBuffer = timer;
+      rp.sampleBufferAttachments[0].startOfVertexSampleIndex = 2 * timed;
+      rp.sampleBufferAttachments[0].endOfVertexSampleIndex = MTLCounterDontSample;
+      rp.sampleBufferAttachments[0].startOfFragmentSampleIndex = MTLCounterDontSample;
+      rp.sampleBufferAttachments[0].endOfFragmentSampleIndex = 2 * timed + 1;
+      timed++;
+    } else {
+      rp.sampleBufferAttachments[0].sampleBuffer = nil;
+    }
+  };
+  for (const auto& l : job.lights) {
+    id<MTLTexture> tex = (__bridge id<MTLTexture>)l.texture;
+    if (!tex) continue;
+    const uint32_t faces = l.cube ? 6 : 1;
+    const uint32_t fs = l.cube ? uint32_t(tex.width / 3) : uint32_t(tex.width);
+    // (a cube face's guard band: the filter's taps past its edge still land on it)
+    const float tan_half = l.cube ? 1.0f + 8.0f / float(fs) : l.tan_half;
+    const float far = l.range * 1.8f;
+    GpuView views[6];
+    for (uint32_t face = 0; face < faces; face++) {
+      float fwd[3] = {l.dir[0], l.dir[1], l.dir[2]};
+      if (l.cube) fwd[0] = fwd[1] = fwd[2] = 0.0f, fwd[face / 2] = face & 1 ? -1.0f : 1.0f;
+      GpuView& v = views[face];
+      v = GpuView{};
+      Basis(fwd, v.r, v.u, v.f);
+      v.p[0] = 1.0f / tan_half, v.p[1] = l.near, v.p[2] = 1.0f / l.range, v.p[3] = far;
+    }
+    const float side = std::sqrt(1.0f + tan_half * tan_half);
+    // Its casters per face (bit per face), statics first; the statics' identity (the cache's key).
+    std::vector<std::pair<uint32_t, uint8_t>> mine;
+    std::vector<uint64_t> keys;
+    bool dynamics = false;
+    for (size_t ci = 0; ci < cands.size(); ci++) {
+      const Cand& c = cands[ci];
+      const float rel[3] = {float(c.center[0] - l.pos[0]), float(c.center[1] - l.pos[1]), float(c.center[2] - l.pos[2])};
+      const float d2 = rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2];
+      if (d2 > (l.range + c.radius) * (l.range + c.radius)) continue;
+      // (the light's own vehicle: its lamps sit inside it)
+      if (ci >= statics && l.own[3] > 0.0f) {
+        const float ox = c.center[0] - l.own[0], oy = c.center[1] - l.own[1], oz = c.center[2] - l.own[2];
+        if (ox * ox + oy * oy + oz * oz < c.radius * c.radius) continue;
+      }
+      uint8_t mask = 0;
+      // (smaller than a texel of the map where it is: no shadow worth drawing, only shimmer)
+      const float texel_at = 2.0f * std::sqrt(d2) * tan_half / float(fs);
+      if (c.radius < 0.5f * texel_at) continue;
+      for (uint32_t face = 0; face < faces; face++) {
+        const GpuView& v = views[face];
+        const float z = rel[0] * v.f[0] + rel[1] * v.f[1] + rel[2] * v.f[2];
+        if (z + c.radius < l.near) continue;
+        const float x = rel[0] * v.r[0] + rel[1] * v.r[1] + rel[2] * v.r[2];
+        const float y = rel[0] * v.u[0] + rel[1] * v.u[1] + rel[2] * v.u[2];
+        if (std::fabs(x) - tan_half * z > c.radius * side || std::fabs(y) - tan_half * z > c.radius * side) continue;
+        mask |= uint8_t(1u << face);
+      }
+      if (!mask) continue;
+      mine.push_back({uint32_t(ci), mask});
+      if (ci < statics) {
+        uint64_t key = 0xCBF29CE484222325ull;
+        key = (key ^ uint64_t(uintptr_t(c.mesh))) * 0x100000001B3ull;
+        for (int k = 0; k < 3; k++) key = (key ^ uint64_t(int64_t(std::lround(c.m[9 + k] * 100.0f)))) * 0x100000001B3ull;
+        keys.push_back((key ^ mask) * 0x100000001B3ull);
+      } else {
+        dynamics = true;
+      }
+    }
+    // (nearest first: the depth test then skips what lies behind)
+    std::sort(mine.begin(), mine.end(), [&](const auto& a, const auto& b) {
+      auto d2 = [&](const Cand& c) {
+        const double x = c.center[0] - l.pos[0], y = c.center[1] - l.pos[1], z = c.center[2] - l.pos[2];
+        return x * x + y * y + z * z;
+      };
+      return d2(cands[a.first]) < d2(cands[b.first]);
+    });
+    auto draw = [&](id<MTLRenderCommandEncoder> re, bool want_static, bool want_dynamic) {
+      [re setCullMode:MTLCullModeNone];
+      [re setDepthStencilState:rs_.depth_state];
+      id<MTLRenderPipelineState> bound = nil;
+      for (uint32_t face = 0; face < faces; face++) {
+        const MTLViewport vp = {double(l.cube ? (face % 3) * fs : 0), double(l.cube ? (face / 3) * fs : 0), double(fs),
+                                double(fs), 0.0, 1.0};
+        [re setViewport:vp];
+        [re setVertexBytes:&views[face] length:sizeof(GpuView) atIndex:2];
+        [re setFragmentBytes:&views[face] length:sizeof(GpuView) atIndex:2];
+        rs_.views++;
+        for (const auto& [ci, mask] : mine) {
+          if (!(mask & (1u << face))) continue;
+          const bool dyn = ci >= statics;
+          if (dyn ? !want_dynamic : !want_static) continue;
+          const Cand& c = cands[ci];
+          Mesh& m = *c.mesh;
+          const bool cutout = m.cutout && m.uvs && m.texture;
+          id<MTLRenderPipelineState> want = cutout ? rs_.cut : rs_.solid;
+          if (want != bound) [re setRenderPipelineState:want], bound = want;
+          float xf[16];
+          for (int col = 0; col < 4; col++) {
+            for (int k = 0; k < 3; k++) xf[col * 4 + k] = c.m[col * 3 + k];
+            xf[col * 4 + 3] = 0.0f;
+          }
+          for (int k = 0; k < 3; k++) xf[12 + k] = float(double(c.m[9 + k]) - l.pos[k]);
+          [re setVertexBuffer:c.vertices offset:0 atIndex:0];
+          [re setVertexBytes:xf length:sizeof(xf) atIndex:1];
+          const uint32_t cut = cutout ? 1 : 0;
+          [re setVertexBytes:&cut length:4 atIndex:4];
+          if (cutout) {
+            [re setVertexBuffer:m.uvs offset:0 atIndex:3];
+            [re setFragmentTexture:m.texture atIndex:0];
+            [re setFragmentBytes:&m.alpha_ref length:4 atIndex:5];
+          }
+          [re drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:m.index_count indexType:MTLIndexTypeUInt32
+                        indexBuffer:m.indices indexBufferOffset:0];
+          rs_.draws++;
+          if (dyn) rs_.dyn_draws++;
+          rs_.tris += m.index_count / 3;
+        }
+      }
+    };
+    auto pass = [&](id<MTLTexture> target, bool clear) {
+      MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+      rp.colorAttachments[0].texture = target;
+      rp.colorAttachments[0].loadAction = clear ? MTLLoadActionClear : MTLLoadActionLoad;
+      rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+      rp.colorAttachments[0].clearColor = MTLClearColorMake(1.0, 1.0, 1.0, 1.0);
+      __strong id<MTLTexture>& depth = rs_.depths[uint64_t(target.width) | uint64_t(target.height) << 32];
+      if (!depth) {
+        MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                     width:target.width
+                                                                                    height:target.height
+                                                                                 mipmapped:NO];
+        d.usage = MTLTextureUsageRenderTarget;
+        d.storageMode = MTLStorageModeMemoryless;
+        depth = [g.device newTextureWithDescriptor:d];
+      }
+      rp.depthAttachment.texture = depth;
+      rp.depthAttachment.loadAction = MTLLoadActionClear;
+      rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+      rp.depthAttachment.clearDepth = 1.0;
+      stamp(rp);
+      return [cb renderCommandEncoderWithDescriptor:rp];
+    };
+    // A light that keeps still (a lamp; a parked car) draws its still casters once into its cache;
+    // each frame then starts from a copy of it and adds only what moves (peds, vehicles).
+    StaticCache& sc = rs_.caches[l.texture];
+    const bool still = sc.pose_frame + 1 >= g.frame && std::fabs(sc.pos[0] - l.pos[0]) < 0.002 &&
+                       std::fabs(sc.pos[1] - l.pos[1]) < 0.002 && std::fabs(sc.pos[2] - l.pos[2]) < 0.002 &&
+                       std::fabs(sc.dir[0] - l.dir[0]) < 1e-4f && std::fabs(sc.dir[1] - l.dir[1]) < 1e-4f &&
+                       std::fabs(sc.dir[2] - l.dir[2]) < 1e-4f && sc.range == l.range && sc.tan_half == l.tan_half &&
+                       sc.cube == l.cube;
+    for (int k = 0; k < 3; k++) sc.pos[k] = l.pos[k], sc.dir[k] = l.dir[k];
+    sc.range = l.range, sc.tan_half = l.tan_half, sc.cube = l.cube, sc.pose_frame = g.frame;
+    if (!still || !REXCVAR_GET(gtav_light_shadow_cache)) {  // (moving: everything, straight into the map)
+      sc.valid = false;
+      id<MTLRenderCommandEncoder> re = pass(tex, true);
+      draw(re, true, true);
+      [re endEncoding];
+      rs_.lights++;
+      continue;
+    }
+    // Rebuilt when a still caster turns up that it lacks (a new object, another level of detail).
+    // One the game skipped this frame (occluded, culled) stays in it: it is still there.
+    bool fresh = sc.valid;
+    for (size_t k = 0; k < keys.size() && fresh; k++) fresh = sc.keys.count(keys[k]) != 0;
+    if (!fresh || !sc.tex || sc.tex.width != tex.width || sc.tex.height != tex.height) {
+      if (!sc.tex || sc.tex.width != tex.width || sc.tex.height != tex.height) {
+        MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
+                                                                                     width:tex.width
+                                                                                    height:tex.height
+                                                                                 mipmapped:NO];
+        d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        d.storageMode = MTLStorageModePrivate;
+        sc.tex = [g.device newTextureWithDescriptor:d];
+        if (!sc.tex) continue;
+      }
+      id<MTLRenderCommandEncoder> re = pass(sc.tex, true);
+      draw(re, true, false);
+      [re endEncoding];
+      sc.valid = true;
+      sc.keys.clear();
+      sc.keys.insert(keys.begin(), keys.end());
+      rs_.cache_builds++;
+    } else {
+      rs_.cache_hits++;
+    }
+    CopyTexture(cb, sc.tex, tex);
+    if (dynamics) {
+      id<MTLRenderCommandEncoder> re = pass(tex, false);
+      draw(re, false, true);
+      [re endEncoding];
+    }
+    rs_.lights++;
+  }
+  if (timer && timed) {
+    const size_t n = timed;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+      // (the encoders' start/end pairs this frame: as many as were stamped, up to 64)
+      NSData* data = [timer resolveCounterRange:NSMakeRange(0, 2 * n)];
+      if (!data || data.length < 2 * n * sizeof(MTLCounterResultTimestamp)) return;
+      const auto* ts = static_cast<const MTLCounterResultTimestamp*>(data.bytes);
+      double ns = 0;
+      for (size_t i = 0; i < n; i++)
+        if (ts[2 * i].timestamp && ts[2 * i + 1].timestamp > ts[2 * i].timestamp && ts[2 * i + 1].timestamp != MTLCounterErrorValue)
+          ns += double(ts[2 * i + 1].timestamp - ts[2 * i].timestamp);
+      std::lock_guard tl(rs_.timing_mutex);
+      rs_.gpu_ns += ns;
+      rs_.gpu_frames++;
+    }];
+  }
+  rs_.cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// The copy of a light target (by size and format: a save and its restore find the same one, in
+// whichever thread replays them).
+id<MTLTexture> SavedFor(id<MTLTexture> target) {
+  std::lock_guard lock(g.mutex);
+  auto& t = rs_.saved[uint64_t(target.width) | uint64_t(target.height) << 16 | uint64_t(target.pixelFormat) << 32];
+  if (!t) {
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target.pixelFormat
+                                                                                 width:target.width
+                                                                                height:target.height
+                                                                             mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead;
+    d.storageMode = MTLStorageModePrivate;
+    t = [g.device newTextureWithDescriptor:d];
+  }
+  return t;
+}
+
+void SaveLightTarget(plume::RenderCommandList* list, plume::RenderTexture* target_in) {
+  if (!RasterReady() || !target_in) return;
+  id<MTLTexture> target = (__bridge id<MTLTexture>)target_in->getNativeHandle();
+  id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
+  if (!target || !cb) return;
+  id<MTLTexture> saved = SavedFor(target);
+  if (saved) CopyTexture(cb, target, saved);
+}
+
+void RestoreLightTarget(plume::RenderCommandList* list, plume::RenderTexture* target_in) {
+  if (!RasterReady() || !target_in) return;
+  id<MTLTexture> target = (__bridge id<MTLTexture>)target_in->getNativeHandle();
+  id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)list->beginExternalEncoding();
+  if (!cb || !target) return;
+  id<MTLTexture> saved = SavedFor(target);
+  if (!saved) return;
+  id<MTLRenderPipelineState> p = nil;
+  {
+    std::lock_guard lock(g.mutex);
+    auto& slot = rs_.restore[uint64_t(target.pixelFormat)];
+    if (!slot) {
+      MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+      d.vertexFunction = [rs_.library newFunctionWithName:@"FullVS"];
+      d.fragmentFunction = [rs_.library newFunctionWithName:@"RestorePS"];
+      d.colorAttachments[0].pixelFormat = target.pixelFormat;
+      d.colorAttachments[0].writeMask = MTLColorWriteMaskAlpha;
+      slot = [g.device newRenderPipelineStateWithDescriptor:d error:nil];
+    }
+    p = slot;
+  }
+  if (!p) return;
+  MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+  rp.colorAttachments[0].texture = target;
+  rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+  rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+  id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+  [re setRenderPipelineState:p];
+  MTLViewport vp = {0, 0, double(target.width), double(target.height), 0, 1};
+  [re setViewport:vp];
+  [re setFragmentTexture:saved atIndex:0];
+  [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+  [re endEncoding];
+}
+
+void RasterEndFrame() {
+  if (!rs_.ok) return;
+  if (++rs_.frames % 300 == 0 && rs_.lights) {
+    double gpu = 0;
+    {
+      std::lock_guard tl(rs_.timing_mutex);
+      gpu = rs_.gpu_frames ? rs_.gpu_ns * rs_.tick_ns / rs_.gpu_frames / 1e6 : 0;
+      rs_.gpu_ns = 0, rs_.gpu_frames = 0;
+    }
+    REXLOG_INFO("[ls] a frame: {:.1f} lights, {:.1f} views, {:.0f} draws ({:.0f} moving), {:.0f}k triangles; CPU {:.2f} ms, "
+                "GPU maps {:.3f} ms; cache {:.1f} built {:.1f} reused; {} instances, {} meshes",
+                rs_.lights / 300.0, rs_.views / 300.0, rs_.draws / 300.0, rs_.dyn_draws / 300.0, rs_.tris / 300.0 / 1000.0,
+                rs_.cpu_ms / 300.0, gpu, rs_.cache_builds / 300.0, rs_.cache_hits / 300.0, g.instances.size(), g.meshes.size());
+    rs_.cache_builds = rs_.cache_hits = 0;
+    rs_.lights = rs_.views = rs_.draws = rs_.dyn_draws = rs_.tris = 0;
+    rs_.cpu_ms = 0;
+  }
+  if (REXCVAR_GET(gtav_rt_shadows) && Available()) return;  // (EndFrame's own bookkeeping follows)
+  if (!g_raster_capture.load(std::memory_order_relaxed)) {
+    // (no shadowed light for a minute, e.g. daytime: the captured world's memory let go)
+    if (++rs_.idle_frames == 1800) {
+      std::lock_guard lock(g.mutex);
+      g.instances.clear(), g.dynamic.clear(), g.dynamic_frame.clear(), g.pending.clear(), g.pending_set.clear();
+      g.meshes.clear();
+      rs_.caches.clear();
+      REXLOG_INFO("[ls] idle: captured meshes released");
+    }
+    return;
+  }
+  rs_.idle_frames = 0;
+  std::lock_guard lock(g.mutex);
+  g.dynamic_frame.clear();
+  g.frame++;
+  if (g.frame % 60 == 0)
+    for (auto it = g.dynamic.begin(); it != g.dynamic.end();)
+      if (g.frame - it->second.frame > 60 && it->second.frame != ~0ull) it = g.dynamic.erase(it);
+      else ++it;
+  if (g.frame % 300 == 0)
+    for (auto it = g.meshes.begin(); it != g.meshes.end();)
+      if (g.frame - it->second.last_frame > 600) {
+        Mesh* gone = &it->second;
+        std::erase_if(g.instances, [&](const auto& e) { return e.second.mesh == gone; });
+        g.pending_set.erase(it->first);
         it = g.meshes.erase(it);
       } else {
         ++it;

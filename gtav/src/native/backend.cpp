@@ -81,6 +81,7 @@
 REXCVAR_DECLARE(std::string, gtav_native_spirv_dir);
 REXCVAR_DECLARE(bool, gtav_native_compile);
 REXCVAR_DECLARE(bool, gtav_native_flicker_catch);
+REXCVAR_DECLARE(bool, gtav_widescreen);
 #if defined(__APPLE__) && TARGET_OS_IPHONE
 #define GTAV_BIG_RETICLE_DEFAULT true
 #else
@@ -182,6 +183,18 @@ REXCVAR_DEFINE_DOUBLE(gtav_native_pipeline_wait_ms, GTAV_PIPELINE_WAIT_DEFAULT, 
 // Live experiments for the clear-sky slabs (settable while running through logs/menu_set).
 REXCVAR_DEFINE_BOOL(gtav_native_colorless, true, "GTAV",
                     "Depth-only draws keep the bound pass's colour attachments with writes off (fewer passes)");
+// 12-07: every translated pixel shader that writes colour ended in a runtime-branched clip() for
+// the Xenos alpha-to-mask, so the GPU had to treat every pipeline as one that may discard: on
+// Apple's tile GPUs that costs the early depth test and hidden surface removal for all of the
+// G-buffer's opaque geometry. Off: both bits always set (the old behaviour, for A/B).
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#define GTAV_SPEC_OUTPUTS_DEFAULT false  // (the phone's precompiled shaders predate spirv-0.6.0-2)
+#else
+#define GTAV_SPEC_OUTPUTS_DEFAULT true
+#endif
+REXCVAR_DEFINE_BOOL(gtav_native_spec_outputs, GTAV_SPEC_OUTPUTS_DEFAULT, "GTAV",
+                    "Pipelines compile the alpha-to-mask discard and the output scale only when the draw uses "
+                    "them (live; new pipelines)");
 REXCVAR_DEFINE_BOOL(gtav_native_keep_targets, false, "GTAV",
                     "Draws into some of the bound pass's attachments (fewer colour targets, or no depth) keep the "
                     "pass and leave the others unwritten, instead of starting a pass with the smaller set (live)");
@@ -190,6 +203,9 @@ REXCVAR_DEFINE_INT32(gtav_native_cube_every, 1, "GTAV",
                      "frame. N > 1 redraws it every Nth frame and passes over its draws, clears and resolves on "
                      "the others: reflections on cars and windows then move at 1/N of the frame rate (live)");
 REXCVAR_DEFINE_BOOL(gtav_native_depth_clamp, false, "GTAV", "Experiment: depth clamp instead of far/near clipping");
+REXCVAR_DEFINE_BOOL(gtav_widescreen_depth_clamp, true, "GTAV",
+                    "Widescreen: geometry in front of the near plane is drawn (depth clamp) instead of cut away, "
+                    "so the wider view does not show inside walls the camera rests against");
 REXCVAR_DEFINE_DOUBLE(gtav_native_depth_bias_scale, 1.0, "GTAV",
                       "Native renderer (diagnostic, live): multiplier on the constant part of the guest polygon "
                       "offset (host depth bias); 0 disables it");
@@ -479,6 +495,21 @@ enum DiagMode : uint32_t { kDiagOff, kDiagDepthAlways, kDiagNoCull, kDiagFlat, k
 const char* const kDiagNames[kDiagModes] = {"off", "depth_always", "no_cull", "flat", "flat+depth_always"};
 std::atomic<uint32_t> g_diag_mode{kDiagOff};
 
+REXCVAR_DEFINE_BOOL(gtav_light_shadows, true, "GTAV",
+                    "Shadows for the game's unshadowed local lights (lamps, vehicle headlights): raster shadow maps");
+REXCVAR_DEFINE_INT32(gtav_light_shadow_cars, 5, "GTAV", "Light shadows: vehicles whose headlights cast shadows (nearest)");
+REXCVAR_DEFINE_DOUBLE(gtav_light_shadow_car_range, 30.0, "GTAV", "Light shadows: vehicles within this distance (m)");
+REXCVAR_DEFINE_INT32(gtav_light_shadow_budget, 8, "GTAV",
+                     "Light shadows: lamps shadowed at once (a point light or a wide spot counts 2)");
+REXCVAR_DEFINE_DOUBLE(gtav_light_shadow_range, 40.0, "GTAV", "Light shadows: lamps whose reach is within this distance (m)");
+REXCVAR_DEFINE_DOUBLE(gtav_light_shadow_min_strength, 0.5, "GTAV", "Light shadows: fainter lamps cast none");
+REXCVAR_DEFINE_INT32(gtav_light_shadow_res, 512, "GTAV", "Light shadows: lamps' map size (a point light: per 2 faces)");
+REXCVAR_DEFINE_INT32(gtav_light_shadow_headlight_res, 1024, "GTAV", "Light shadows: headlights' map size");
+REXCVAR_DEFINE_DOUBLE(gtav_light_shadow_blur, 1.6, "GTAV", "Light shadows: lamps' filter radius (map texels)");
+REXCVAR_DEFINE_DOUBLE(gtav_light_shadow_headlight_blur, 2.2, "GTAV", "Light shadows: headlights' filter radius (map texels)");
+REXCVAR_DEFINE_INT32(gtav_light_shadow_fade_frames, 10, "GTAV", "Light shadows: frames a shadow fades in or out over");
+REXCVAR_DEFINE_INT32(gtav_light_shadow_debug, 0, "GTAV",
+                     "Light shadows (diagnostic): 1 no fade, 2 distance rings from each shadowed light");
 REXCVAR_DEFINE_INT32(gtav_native_diag_all, 0, "GTAV",
                      "Diagnostic: apply this F11 mode to every draw (3 = flat pixel shader; for GPU-cost A/B)");
 
@@ -578,6 +609,52 @@ void ScaleformLog(const FramePacket& f, const DrawCommand& d, const RenderViewpo
   REXLOG_INFO("[sf] frame {} prim {} n {} vs {:08X} ps {:016X} a {:.4f} b {:.4f} c {:.4f} d {:.4f} t {:.1f},{:.1f} box {:.0f},{:.0f}-{:.0f},{:.0f} "
               "vp {:.0f},{:.0f} {:.0f}x{:.0f}",
               f.index, d.primitive, d.inline_size / stride, uint32_t(d.vs_hash >> 32), d.ps_hash, a, b, cc, dd, tx * 0.05f, ty * 0.05f, x0, y0, x1, y1, vp.x, vp.y, vp.width, vp.height);
+}
+
+// Widescreen: a Scaleform draw covering the whole 16:9 stage, shown in the middle of a wider one
+// (its box from the movie matrix c216-c217, as ScaleformLog computes it, in 1280x720 pixels).
+// The draw's box in the full-screen target's pixels (false: not an inline Scaleform draw over the
+// whole 1280x720, at most `max_vertices`, or the screen is not wider than 16:9).
+bool ScaleformBox(const FramePacket& f, const DrawCommand& d, const RenderViewport& vp, uint32_t max_vertices,
+                  float box[4]) {
+  if (!d.is_inline || !d.element_count || d.elements[0].offset || vp.x != 0.0f || vp.y != 0.0f || vp.width < 1279.0f ||
+      vp.height < 719.0f || WidescreenAspect() < 16.0f / 9.0f + 0.01f)
+    return false;
+  const uint32_t type = d.elements[0].type, stride = d.streams[0].stride;
+  if ((type != 0x2C2359 && type != 0x2C23A5) || stride < 8 || d.inline_size / stride == 0 ||
+      d.inline_size / stride > max_vertices)
+    return false;
+  const uint8_t *g = f.At(d.inline_vertices), *c = f.At(d.vs_consts);
+  auto m = [&](int r, int i) { return std::bit_cast<float>(be32(c + r * 16 + 4 * i)); };
+  const float a = m(216, 0), b = m(216, 1), tx = m(216, 3), cc = m(217, 0), dd = m(217, 1), ty = m(217, 3);
+  float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+  for (uint32_t v = 0, n = d.inline_size / stride; v < n; v++, g += stride) {
+    float x, y;
+    if (type == 0x2C2359) {
+      x = float(int16_t(g[0] << 8 | g[1])), y = float(int16_t(g[2] << 8 | g[3]));
+    } else {
+      x = std::bit_cast<float>(be32(g)), y = std::bit_cast<float>(be32(g + 4));
+    }
+    // Stage (UIPosMtx c216-c217) then the movie's placement on the screen (gWorldViewProj c8-c11):
+    // a 16:9 movie is put in the middle of a wider screen there.
+    const float u = a * x + b * y + tx, w = cc * x + dd * y + ty;
+    const float cx = u * m(8, 0) + w * m(9, 0) + m(11, 0), cy = u * m(8, 1) + w * m(9, 1) + m(11, 1);
+    const float cw = u * m(8, 3) + w * m(9, 3) + m(11, 3);
+    if (!(std::abs(cw) > 1e-6f)) return false;
+    const float sx = (cx / cw + 1.0f) * 640.0f, sy = (1.0f - cy / cw) * 360.0f;
+    x0 = std::min(x0, sx), y0 = std::min(y0, sy), x1 = std::max(x1, sx), y1 = std::max(y1, sy);
+  }
+  box[0] = x0, box[1] = y0, box[2] = x1, box[3] = y1;
+  return true;
+}
+// Widescreen: a Scaleform draw spanning exactly the middle 16:9 of the screen, at least half its
+// height: the backdrop of a 16:9 movie (web pages, save prompts) or the sniper scope's mask.
+bool FullStage169(const FramePacket& f, const DrawCommand& d, const RenderViewport& vp) {
+  float b[4];
+  if (!ScaleformBox(f, d, vp, 4096, b)) return false;
+  const float left = 640.0f * (1.0f - (16.0f / 9.0f) / WidescreenAspect());
+  return std::abs(b[0] - left) < 4.0f && std::abs(b[2] - (1280.0f - left)) < 4.0f &&
+         std::min(b[3], 720.0f) - std::max(b[1], 0.0f) >= 360.0f;
 }
 
 // Byte-swaps `words` units of W bytes per vertex (guest stream -> host stream).
@@ -1199,12 +1276,31 @@ void DisplayTexel(const DecodedTexture& t, uint32_t x, uint32_t y, uint8_t rgb[3
 // --gtav_native_render_scale: pipelines drawing into scaled targets carry this spec bit (it also
 // keys them apart) and get spec constant 1 = 1 / scale, which the shaders' vPos is multiplied by.
 constexpr uint32_t kSpecScaled = 1u << 8;
+constexpr uint32_t kSpecAlphaToMask = 1u << 5;  // shader_common.h SPEC_CONSTANT_ALPHA_TO_MASK
+constexpr uint32_t kSpecColorScale = 1u << 6;   // SPEC_CONSTANT_COLOR_SCALE
 float g_pixel_scale_inv = 1.0f;
+// Bits 16-23 (with kSpecScaled): the target's scale in sixteenths when it is not the render scale
+// (an upscaler's scene drawn below it, gtav_native_metalfx_aa 2-4/12-14). 0: 1 / render scale.
+// Without it a scene at 81% read vPos as if at 100%: lights' shadows slid with the camera.
+constexpr uint32_t kSpecScaleShift = 16;
 uint32_t SpecConstants(uint32_t spec, RenderSpecConstant out[2]) {
   out[0] = RenderSpecConstant(0, spec);
   if (!(spec & kSpecScaled)) return 1;
-  out[1] = RenderSpecConstant(1, std::bit_cast<uint32_t>(g_pixel_scale_inv));
+  const uint32_t sixteenths = (spec >> kSpecScaleShift) & 0xFF;
+  const float inv = sixteenths ? 16.0f / float(sixteenths) : g_pixel_scale_inv;
+  out[1] = RenderSpecConstant(1, std::bit_cast<uint32_t>(inv));
   return 2;
+}
+
+// Widescreen (--gtav_widescreen_depth_clamp): the picture is wider than the game's 16:9 at the same
+// height, so the near plane is wider too and its sides reach into a wall the camera rests against
+// (the game keeps the 16:9 near plane clear of walls): geometry in front of the near plane is drawn
+// at the nearest depth instead of being cut away. Depth tested draws only; set when a pipeline is
+// built (live or warmed from pipelines.bin), so the saved pipelines' keys stay the same.
+void ApplyDepthClip(RenderGraphicsPipelineDesc& desc) {
+  const bool wide = REXCVAR_GET(gtav_widescreen) && REXCVAR_GET(gtav_widescreen_depth_clamp) &&
+                           WidescreenAspect() > 16.0f / 9.0f + 0.01f;
+  desc.depthClipEnabled = !(REXCVAR_GET(gtav_native_depth_clamp) || (wide && desc.depthEnabled));
 }
 
 struct PipelineJob {
@@ -1259,6 +1355,7 @@ class PipelineCompiler {
       }
       auto t0 = std::chrono::steady_clock::now();
       const uint32_t failed_before = plume::g_failedRenderPipelines;
+      ApplyDepthClip(job->desc);
       job->result = device->createGraphicsPipeline(job->desc);
       if (plume::g_failedRenderPipelines != failed_before)
         REXLOG_WARN("[metal] pipeline refused by Metal (its draws are skipped): vs {:016X} ps {:016X}, depth format {}, "
@@ -1745,6 +1842,7 @@ class PipelineWarmer {
         desc.specConstantsCount = SpecConstants(spec.value, specs);
         desc.specConstants = specs;
         const uint32_t failed_before = plume::g_failedRenderPipelines;
+        ApplyDepthClip(desc);
         pipeline = device_->createGraphicsPipeline(desc);
         if (plume::g_failedRenderPipelines != failed_before)
           REXLOG_WARN("[metal] warm-up pipeline refused by Metal (its draws are skipped): vs {:016X} ps {:016X}, depth "
@@ -3227,6 +3325,73 @@ struct Backend::Impl {
     return hist;
   }
 
+  // After an upscale, the post phase draws (mission markers, glows) into its own full-size targets:
+  // its depth gets the scene's, upscaled, or those draws showed through everything.
+  std::unique_ptr<RenderPipelineLayout> du_layout;
+  std::unique_ptr<RenderShader> du_ps;
+  std::unordered_map<uint32_t, std::unique_ptr<RenderPipeline>> du_pipelines;  // by depth format
+  const RenderTexture* du_fb_texture = nullptr;
+  std::unique_ptr<RenderFramebuffer> du_fb;
+  void UpscaleDepth(RenderCommandList* list, RenderTarget* scene_depth, RenderTarget* post_depth) {
+    if (!scene_depth || !post_depth || !post_depth->texture || !scene_depth->descriptor || !blit_vs) return;
+    if (!du_layout) {
+      RenderDescriptorSetBuilder set;
+      RenderPipelineLayoutBuilder lb;
+      lb.begin(false, true);
+      set.begin();
+      set.addTexture(0, kTextureDescriptors);
+      set.end(true, kTextureDescriptors);
+      lb.addDescriptorSet(set);
+      lb.addPushConstant(0, 4, 16, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
+      lb.end();
+      du_layout = lb.create(device);
+      du_ps = CreateShader(device, g_native_depthup_ps, sizeof(g_native_depthup_ps), "PSDepthUp");
+    }
+    if (!du_layout || !du_ps) return;
+    auto& pipeline = du_pipelines[uint32_t(post_depth->format)];
+    if (!pipeline) {
+      RenderGraphicsPipelineDesc desc;
+      desc.pipelineLayout = du_layout.get();
+      desc.vertexShader = blit_vs.get();
+      desc.pixelShader = du_ps.get();
+      desc.renderTargetCount = 0;
+      desc.depthTargetFormat = post_depth->format;
+      desc.depthEnabled = true;
+      desc.depthWriteEnabled = true;
+      desc.depthFunction = RenderComparisonFunction::ALWAYS;
+      pipeline = device->createGraphicsPipeline(desc);
+    }
+    if (!pipeline) return;
+    if (du_fb_texture != post_depth->texture.get() || !du_fb) {
+      du_fb = device->createFramebuffer(RenderFramebufferDesc(nullptr, 0, post_depth->texture.get()));
+      du_fb_texture = post_depth->texture.get();
+    }
+    if (!du_fb) return;
+    FlushClears(list, post_depth);  // (its creation clear first, not over the copy)
+    const uint32_t ow = Sz(1280, post_depth->scale), oh = Sz(720, post_depth->scale);
+    const uint32_t sw = Sz(1280, scene_depth->scale), sh = Sz(720, scene_depth->scale);
+    Transition(list, scene_depth->texture.get(), RenderTextureLayout::SHADER_READ);
+    Transition(list, post_depth->texture.get(), RenderTextureLayout::DEPTH_WRITE);
+    list->setFramebuffer(du_fb.get());
+    bound_fb = nullptr;
+    list->setViewports(RenderViewport(0, 0, float(ow), float(oh)));
+    list->setScissors(RenderRect(0, 0, int32_t(ow), int32_t(oh)));
+    list->setGraphicsPipelineLayout(du_layout.get());
+    list->setPipeline(pipeline.get());
+    list->setGraphicsDescriptorSet(texture_set.get(), 0);
+    struct {
+      uint32_t depth;
+      float scale[2];
+      uint32_t pad;
+    } push{scene_depth->descriptor, {float(sw) / float(ow), float(sh) / float(oh)}, 0};
+    list->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+    list->drawInstanced(3, 1, 0, 0);
+    InvalidateDrawState();
+    if (du_logged_++ == 0)
+      REXLOG_INFO("[native] post-upscale depth: {}x{} -> {}x{} (markers stay behind the scene)", sw, sh, ow, oh);
+  }
+  uint32_t du_logged_ = 0;
+
   // At the scene's last HDR resolve: camera motion and depth, MetalFX, the result back into `scene`.
   // Returns the target the resolve continues from: `scene`, or with upscaling the post phase's
   // target of the same surface, which then holds the full-size result.
@@ -3397,6 +3562,10 @@ struct Backend::Impl {
       post_phase_override = false;
       if (!out || !out->texture) return scene;
       FlushClears(list, out);  // its creation clear runs now, not over the copy below
+      post_phase_override = true;
+      RenderTarget* post_depth = Target(dt.base, dt.float24, true, regs::Surface(r).pitch, 0, 720);
+      post_phase_override = false;
+      if (post_depth != depth) UpscaleDepth(list, depth, post_depth);
     }
     Transition(list, result, RenderTextureLayout::COPY_SOURCE);
     Transition(list, out->texture.get(), RenderTextureLayout::COPY_DEST);
@@ -3660,6 +3829,456 @@ struct Backend::Impl {
     InvalidateDrawState();
     bound_fb = nullptr;
   }
+  // ---- Raster shadows for the game's unshadowed local lights (raytrace::RenderLightShadows,
+  // shaders/native_lightshadow.hlsl), --gtav_light_shadows. At the frame's first light volume the
+  // frame's lights ahead are gathered (its packet holds every draw) and the ones that matter
+  // chosen: the headlights of up to gtav_light_shadow_cars vehicles within
+  // gtav_light_shadow_car_range of the camera, and lamps of any kind (a spot: one map; a point
+  // light or a wide spot: six cube faces, counted double) up to gtav_light_shadow_budget within
+  // gtav_light_shadow_range. Their maps are drawn then (outside the light pass). Each chosen
+  // light's draw gets its visibility in the target's alpha first (a full-screen pass over its
+  // screen rectangle, inside the light pass) and blends src * dst alpha + dst. The target's alpha
+  // is saved before the first shadowed light and put back at the next other colour draw. Shadows
+  // fade in and out over a third of a second (no popping, no flicker).
+  bool ls_on = false;
+  struct LsMap {
+    std::unique_ptr<RenderTexture> tex;
+    uint32_t descriptor = 0, w = 0, h = 0;
+    bool used = false;
+  };
+  enum LsClass : int { kLsCar, kLsSpot, kLsCube };
+  static constexpr int kLsMapsPerClass = 10;
+  LsMap ls_maps[3][kLsMapsPerClass];
+  struct LsLight {
+    float pos[3] = {}, dir[3] = {0, 0, -1}, range = 0, tan_half = 1, near = 0.3f;
+    float own[4] = {};
+    int cls = kLsSpot;
+    float fade = 0;  // shown strength (0..1)
+    float reach = 1;  // by its distance from the camera: to nothing at the selection's edge
+    bool wanted = false, present = false;
+    LsMap* map = nullptr;
+  };
+  std::vector<LsLight> ls_lights;      // chosen (and fading out)
+  std::vector<int16_t> ls_draw_light;  // this frame: draw index -> ls_lights index (-1: none)
+  uint64_t ls_plan_frame = ~0ull;
+  uint64_t ls_lit_frame = 0;  // the last frame with a shadowed light (the world's capture runs near it)
+  bool ls_capture = false;
+  raytrace::LightShadowJob ls_job;
+  int ls_vis = -1;    // this draw's light: its visibility pass goes before it
+  int ls_alpha = -1;  // the light whose visibility the target's alpha holds
+  RenderTarget* ls_segment = nullptr;  // the light target saved (its alpha in use)
+  std::unique_ptr<RenderPipelineLayout> ls_layout;
+  std::unique_ptr<RenderShader> ls_ps;
+  std::unordered_map<uint64_t, std::unique_ptr<RenderPipeline>> ls_pipelines;
+  double ls_inv[16] = {};  // camera-relative inverse view-projection (clip -> world - eye)
+  double ls_eye[3] = {};
+  float ls_planes[4][4] = {};
+  uint64_t ls_cam_frame = ~0ull;
+  bool ls_cam_ok = false;
+  uint64_t ls_stat[6] = {};  // (per 300 frames) planned frames, candidates, chosen, visibility passes, segments, maps
+  uint64_t ls_stat_frame = 0;
+  double ls_plan_ms = 0, ls_capture_ms = 0, ls_skin_ms = 0;
+  uint64_t ls_skins = 0, ls_adds = 0;
+  static void LsRun(RenderCommandList* target, uint32_t kind, const void* ptr) {
+    switch (kind) {
+      case kUserLsMaps: raytrace::RenderLightShadows(target, *static_cast<const raytrace::LightShadowJob*>(ptr)); break;
+      case kUserLsSave: raytrace::SaveLightTarget(target, static_cast<RenderTexture*>(const_cast<void*>(ptr))); break;
+      case kUserLsRestore: raytrace::RestoreLightTarget(target, static_cast<RenderTexture*>(const_cast<void*>(ptr))); break;
+    }
+  }
+  // Metal encoding of its own between the plume calls (in stream mode, where the worker replays it).
+  void LsExternal(RenderCommandList* list, uint32_t kind, const void* ptr) {
+    if (stream) {
+      *static_cast<const void**>(stream->AppendUser(kind, sizeof(void*))) = ptr;
+      stream->PublishUser();
+    } else {
+      LsRun(list, kind, ptr);
+    }
+    InvalidateDrawState();
+    bound_fb = nullptr;
+  }
+  bool LsCamera() {
+    if (ls_cam_frame == frame) return ls_cam_ok;
+    ls_cam_frame = frame;
+    ls_cam_ok = false;
+    double inv[16];
+    if (!taa.camera || !MatInvertD(taa.vp, inv) || std::fabs(inv[11]) < 1e-12) return false;
+    for (int k = 0; k < 3; k++) ls_eye[k] = inv[8 + k] / inv[11];
+    for (int i = 0; i < 4; i++) {
+      for (int k = 0; k < 3; k++) ls_inv[i * 4 + k] = inv[i * 4 + k] - ls_eye[k] * inv[i * 4 + 3];
+      ls_inv[i * 4 + 3] = inv[i * 4 + 3];
+    }
+    const float* m = taa.vp;  // (row-vector clip = v * vp: the side planes w + x, w - x, w + y, w - y)
+    for (int k = 0; k < 4; k++) {
+      const int axis = k / 2;
+      const float sgn = k & 1 ? -1.0f : 1.0f;
+      float len = 0;
+      for (int i = 0; i < 4; i++) ls_planes[k][i] = m[i * 4 + 3] + sgn * m[i * 4 + axis];
+      for (int i = 0; i < 3; i++) len += ls_planes[k][i] * ls_planes[k][i];
+      len = std::sqrt(std::max(len, 1e-20f));
+      for (int i = 0; i < 4; i++) ls_planes[k][i] /= len;
+    }
+    ls_cam_ok = true;
+    return true;
+  }
+  LsMap* LsTakeMap(int cls) {
+    const uint32_t res = uint32_t(std::clamp(cls == kLsCar ? REXCVAR_GET(gtav_light_shadow_headlight_res)
+                                                           : REXCVAR_GET(gtav_light_shadow_res), 128, 2048));
+    const uint32_t w = cls == kLsCube ? res / 2 * 3 : res, h = cls == kLsCube ? res / 2 * 2 : res;
+    for (LsMap& m : ls_maps[cls]) {
+      if (m.used) continue;
+      if (!m.tex || m.w != w || m.h != h) {
+        m.tex = device->createTexture(RenderTextureDesc::ColorTarget(w, h, RenderFormat::R16_FLOAT));
+        if (!m.tex) return nullptr;
+        if (!m.descriptor) m.descriptor = AllocDescriptor();
+        if (m.descriptor < kFirstTextureDescriptor) return nullptr;
+        texture_set->setTexture(m.descriptor, m.tex.get(), RenderTextureLayout::SHADER_READ);
+        m.w = w, m.h = h;
+      }
+      m.used = true;
+      return &m;
+    }
+    return nullptr;
+  }
+  // The frame's lights from `first` on: which get shadows, their maps drawn.
+  void LsPlan(RenderCommandList* list, const FramePacket& f, const DrawCommand& first) {
+    const auto t0 = std::chrono::steady_clock::now();
+    ls_plan_frame = frame;
+    ls_draw_light.assign(f.draws.size(), -1);
+    if (!LsCamera()) return;
+    struct Cand {
+      float pos[3], dir[3], range, cone, strength;
+      int kind;
+      bool car;
+      float dist, score;
+      std::vector<uint32_t> draws;
+    };
+    std::vector<Cand> cands;
+    const float eye[3] = {float(ls_eye[0]), float(ls_eye[1]), float(ls_eye[2])};
+    for (size_t i = size_t(&first - f.draws.data()); i < f.draws.size(); i++) {
+      const DrawCommand& d = f.draws[i];
+      if (!d.ps_consts || !d.ps_use || (d.primitive != 4 && d.primitive != 5 && d.primitive != 6)) continue;
+      if (d.ps_hash == 0x075DCB37AB2B492Cull) continue;  // (the game's own shadowed light)
+      if (!LightVolumeDraw(f, d, f.At(d.regs))) continue;
+      const uint8_t* pc = f.At(d.ps_consts);
+      auto cf = [&](int reg, int k) { return std::bit_cast<float>(be32(pc + reg * 16 + 4 * k)); };
+      Cand c{};
+      for (int k = 0; k < 3; k++) c.pos[k] = cf(137, k), c.dir[k] = cf(138, k);
+      c.range = cf(141, 1);
+      c.kind = int(cf(141, 0));
+      c.cone = std::min(cf(142, 0), cf(142, 1));
+      c.strength = (0.2126f * cf(140, 0) + 0.7152f * cf(140, 1) + 0.0722f * cf(140, 2)) * cf(140, 3);
+      if (!std::isfinite(c.pos[0]) || !std::isfinite(c.pos[1]) || !std::isfinite(c.pos[2]) || !std::isfinite(c.strength))
+        continue;
+      bool same = false;
+      for (Cand& o : cands)
+        if (std::fabs(o.pos[0] - c.pos[0]) < 0.01f && std::fabs(o.pos[1] - c.pos[1]) < 0.01f &&
+            std::fabs(o.pos[2] - c.pos[2]) < 0.01f && std::fabs(o.range - c.range) < 0.01f) {
+          o.draws.push_back(uint32_t(i));
+          same = true;
+          break;
+        }
+      if (same) continue;
+      // A vehicle's headlights: one light for both lamps (c146, c147), when the shader reads them.
+      bool reads = false;
+      for (const auto& run : d.ps_use->runs) reads = reads || (run.first <= 146 && run.first + run.count >= 148);
+      if (reads) {
+        float a[3], b[3], ab = 0, ac = 0, bc = 0;
+        for (int k = 0; k < 3; k++) {
+          a[k] = cf(146, k), b[k] = cf(147, k);
+          ab += (a[k] - b[k]) * (a[k] - b[k]), ac += (a[k] - c.pos[k]) * (a[k] - c.pos[k]);
+          bc += (b[k] - c.pos[k]) * (b[k] - c.pos[k]);
+        }
+        c.car = std::isfinite(ab) && ab > 0.09f && ab < 9.0f && ac < 9.0f && bc < 9.0f;
+      }
+      float d2 = 0;
+      for (int k = 0; k < 3; k++) d2 += (c.pos[k] - eye[k]) * (c.pos[k] - eye[k]);
+      c.dist = std::sqrt(d2);
+      c.draws.push_back(uint32_t(i));
+      cands.push_back(std::move(c));
+    }
+    ls_stat[1] += cands.size();
+    // (the light's sphere in the camera's view)
+    auto seen = [&](const Cand& c) {
+      for (int k = 0; k < 4; k++)
+        if (ls_planes[k][0] * c.pos[0] + ls_planes[k][1] * c.pos[1] + ls_planes[k][2] * c.pos[2] + ls_planes[k][3] < -c.range)
+          return false;
+      return true;
+    };
+    // (a vehicle's headlights: one wide spot map, however wide their cone; their light is ahead)
+    auto cls_of = [](const Cand& c) {
+      if (c.car) return int(kLsCar);
+      if (c.kind == 4) return int(kLsCube);
+      const float half = std::acos(std::clamp(c.cone, -1.0f, 1.0f));
+      return half > 1.08f ? int(kLsCube) : int(kLsSpot);  // (62 degrees)
+    };
+    auto active = [&](const Cand& c) {
+      for (const LsLight& l : ls_lights) {
+        const float dx = l.pos[0] - c.pos[0], dy = l.pos[1] - c.pos[1], dz = l.pos[2] - c.pos[2];
+        if (dx * dx + dy * dy + dz * dz < (l.cls == kLsCar ? 6.0f : 0.09f) && l.wanted) return true;
+      }
+      return false;
+    };
+    // Vehicles: the nearest; lamps: by how much they light near the camera (bright, wide, near).
+    std::vector<Cand*> cars, lamps;
+    const float car_range = float(REXCVAR_GET(gtav_light_shadow_car_range));
+    const float lamp_range = float(REXCVAR_GET(gtav_light_shadow_range));
+    const float min_strength = float(REXCVAR_GET(gtav_light_shadow_min_strength));
+    for (Cand& c : cands) {
+      if (!(c.range > 2.0f && c.range < 80.0f) || !seen(c)) continue;
+      if (c.car) {
+        if (c.dist < car_range) cars.push_back(&c), c.score = -c.dist * (active(c) ? 0.8f : 1.0f);
+        continue;
+      }
+      const float edge = std::max(c.dist - c.range, 0.0f);
+      if (edge > lamp_range || c.strength < min_strength) continue;
+      c.score = std::sqrt(std::min(c.strength, 16.0f)) * c.range / (edge + 4.0f) * (active(c) ? 1.5f : 1.0f);
+      lamps.push_back(&c);
+    }
+    auto by_score = [](const Cand* a, const Cand* b) { return a->score > b->score; };
+    std::sort(cars.begin(), cars.end(), by_score);
+    std::sort(lamps.begin(), lamps.end(), by_score);
+    std::vector<Cand*> chosen;
+    // Indoors: none chosen, so the shown ones fade out (interiors keep their own lighting).
+    if (Interior()) cars.clear(), lamps.clear();
+    for (size_t i = 0; i < cars.size() && int(i) < REXCVAR_GET(gtav_light_shadow_cars); i++) chosen.push_back(cars[i]);
+    int budget = REXCVAR_GET(gtav_light_shadow_budget);
+    for (Cand* c : lamps) {
+      const int cost = cls_of(*c) == kLsCube ? 2 : 1;
+      if (cost > budget) continue;
+      budget -= cost;
+      chosen.push_back(c);
+    }
+    ls_stat[2] += chosen.size();
+    static const bool ls_log = std::getenv("GTAV_LS_LOG") != nullptr;
+    if (ls_log && frame % 150 == 0) {
+      for (const Cand& c : cands) {
+        bool ch = false;
+        for (const Cand* o : chosen) ch = ch || o == &c;
+        REXLOG_INFO("[ls] frame {} light ({:.1f},{:.1f},{:.1f}) kind {} range {:.1f} cone {:.2f} strength {:.2f} dist {:.1f} "
+                    "car {} class {} seen {} draws {}{}",
+                    frame, c.pos[0], c.pos[1], c.pos[2], c.kind, c.range, c.cone, c.strength, c.dist, c.car, cls_of(c), seen(c),
+                    c.draws.size(), ch ? " CHOSEN" : "");
+      }
+    }
+    // Matched to the lights shown so far (they keep their maps and fade), the others new.
+    for (LsLight& l : ls_lights) l.present = l.wanted = false;
+    std::vector<int> cand_light(cands.size(), -1);
+    for (size_t ci = 0; ci < cands.size(); ci++) {
+      const Cand& c = cands[ci];
+      const int cls = cls_of(c);
+      int best = -1;
+      float best_d = c.car ? 6.0f : 0.09f;
+      for (size_t li = 0; li < ls_lights.size(); li++) {
+        const LsLight& l = ls_lights[li];
+        if (l.present || l.cls != cls) continue;
+        const float dx = l.pos[0] - c.pos[0], dy = l.pos[1] - c.pos[1], dz = l.pos[2] - c.pos[2];
+        const float dd = dx * dx + dy * dy + dz * dz;
+        if (dd < best_d) best_d = dd, best = int(li);
+      }
+      if (best >= 0) ls_lights[best].present = true, cand_light[ci] = best;
+    }
+    for (Cand* c : chosen) {
+      const size_t ci = size_t(c - cands.data());
+      if (cand_light[ci] < 0) {
+        LsLight l;
+        l.cls = cls_of(*c);
+        l.present = true;
+        ls_lights.push_back(l);
+        cand_light[ci] = int(ls_lights.size() - 1);
+      }
+      ls_lights[cand_light[ci]].wanted = true;
+    }
+    const float step = 1.0f / float(std::max(REXCVAR_GET(gtav_light_shadow_fade_frames), 1));
+    for (size_t ci = 0; ci < cands.size(); ci++) {
+      if (cand_light[ci] < 0) continue;
+      const Cand& c = cands[ci];
+      LsLight& l = ls_lights[cand_light[ci]];
+      std::memcpy(l.pos, c.pos, sizeof(l.pos));
+      const float n = std::sqrt(c.dir[0] * c.dir[0] + c.dir[1] * c.dir[1] + c.dir[2] * c.dir[2]);
+      for (int k = 0; k < 3; k++) l.dir[k] = n > 1e-3f ? c.dir[k] / n : (k == 2 ? -1.0f : 0.0f);
+      l.range = c.range;
+      const float half = std::acos(std::clamp(c.cone, -1.0f, 1.0f));
+      l.tan_half = std::tan(std::min(half + 0.07f, l.cls == kLsCar ? 1.2f : 1.15f));
+      l.near = l.cls == kLsCar ? 0.45f : l.dir[2] > 0.5f && l.cls == kLsSpot ? 0.35f : 0.25f;
+      l.own[3] = 0;
+      if (l.cls == kLsCar)
+        for (int k = 0; k < 3; k++) l.own[k] = l.pos[k] - l.dir[k] * 1.2f, l.own[3] = 1.0f;
+      l.fade = l.wanted ? std::min(l.fade + step, 1.0f) : std::max(l.fade - step, 0.0f);
+      // (fading with distance well before the cut-off: no light pops at the edge, and far ones,
+      // a few pixels of shadow, do not shimmer)
+      const float edge = l.cls == kLsCar ? c.dist : std::max(c.dist - c.range, 0.0f);
+      const float limit = l.cls == kLsCar ? car_range : lamp_range;
+      const float t = std::clamp((limit - edge) / (limit * 0.4f), 0.0f, 1.0f);
+      l.reach = t * t * (3.0f - 2.0f * t);
+    }
+    // Gone (no draw this frame) or faded out: their maps free.
+    for (size_t li = 0; li < ls_lights.size(); li++) {
+      LsLight& l = ls_lights[li];
+      if (!l.present || (!l.wanted && l.fade <= 0.0f)) {
+        if (l.map) l.map->used = false;
+        l.map = nullptr;
+        l.present = false;
+      }
+    }
+    // (indices of cand_light stay valid: remove after mapping the draws)
+    for (size_t ci = 0; ci < cands.size(); ci++) {
+      const int li = cand_light[ci];
+      if (li < 0 || !ls_lights[li].present || ls_lights[li].fade <= 0.0f) continue;
+      LsLight& l = ls_lights[li];
+      if (!l.map) l.map = LsTakeMap(l.cls);
+      if (!l.map) continue;
+      for (uint32_t di : cands[ci].draws) ls_draw_light[di] = int16_t(li);
+    }
+    // Compact (keeping the draws' indices): remap.
+    std::vector<int16_t> remap(ls_lights.size(), -1);
+    std::vector<LsLight> kept;
+    for (size_t li = 0; li < ls_lights.size(); li++)
+      if (ls_lights[li].present) remap[li] = int16_t(kept.size()), kept.push_back(ls_lights[li]);
+    ls_lights.swap(kept);
+    for (int16_t& v : ls_draw_light)
+      if (v >= 0) v = remap[v];
+    ls_job.lights.clear();
+    ls_job.frame = frame;
+    std::memcpy(ls_job.planes, ls_planes, sizeof(ls_planes));
+    for (LsLight& l : ls_lights) {
+      if (!l.map || l.fade <= 0.0f) continue;
+      raytrace::LightShadowJob::Light j;
+      j.texture = l.map->tex->getNativeHandle();
+      j.cube = l.cls == kLsCube;
+      for (int k = 0; k < 3; k++) j.pos[k] = l.pos[k], j.dir[k] = l.dir[k];
+      j.tan_half = l.tan_half, j.near = l.near, j.range = l.range;
+      std::memcpy(j.own, l.own, sizeof(j.own));
+      ls_job.lights.push_back(j);
+    }
+    ls_stat[0]++;
+    ls_plan_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (ls_job.lights.empty()) return;
+    ls_lit_frame = frame;
+    ls_stat[5] += ls_job.lights.size();
+    LsExternal(list, kUserLsMaps, &ls_job);
+  }
+  void LsEndSegment(RenderCommandList* list) {
+    if (!ls_segment) return;
+    LsExternal(list, kUserLsRestore, ls_segment->texture.get());
+    ls_segment = nullptr;
+    ls_alpha = -1;
+  }
+  // A light's visibility into the bound target's alpha (after its draw's DrawFront bound the pass).
+  void LsVisibility(RenderCommandList* list, const uint32_t* slots, int li) {
+    if (li < 0 || li >= int(ls_lights.size()) || !slots) return;
+    const LsLight& l = ls_lights[li];
+    RenderTarget* t = bound_color[0];
+    if (!t || !l.map || !LsCamera()) return;
+    if (!ls_layout) {
+      RenderDescriptorSetBuilder set;
+      RenderPipelineLayoutBuilder lb;
+      lb.begin(false, true);
+      set.begin();
+      set.addTexture(0, kTextureDescriptors);
+      set.end(true, kTextureDescriptors);
+      lb.addDescriptorSet(set);
+      lb.addDescriptorSet(set);
+      lb.addDescriptorSet(set);
+      set.begin();
+      set.addSampler(0, kSamplerDescriptors);
+      set.end(true, kSamplerDescriptors);
+      lb.addDescriptorSet(set);
+      lb.addPushConstant(0, 4, 128, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
+      lb.end();
+      ls_layout = lb.create(device);
+      ls_ps = CreateShader(device, g_native_lightshadow_ps, sizeof(g_native_lightshadow_ps), "PSLightShadow");
+    }
+    if (!ls_layout || !ls_ps || !blit_vs) return;
+    uint32_t n = 0;
+    while (n < 4 && bound_color[n]) n++;
+    uint64_t key = bound_depth ? uint64_t(bound_depth->format) : 0;
+    for (uint32_t i = 0; i < n; i++) key = key * 131 + uint64_t(bound_color[i]->format) + 1;
+    key = key * 7 + n;
+    auto& pipeline = ls_pipelines[key];
+    if (!pipeline) {
+      RenderGraphicsPipelineDesc desc;
+      desc.pipelineLayout = ls_layout.get();
+      desc.vertexShader = blit_vs.get();
+      desc.pixelShader = ls_ps.get();
+      desc.renderTargetCount = n;
+      for (uint32_t i = 0; i < n; i++) {
+        desc.renderTargetFormat[i] = bound_color[i]->format;
+        desc.renderTargetBlend[i] = RenderBlendDesc::Copy();
+        desc.renderTargetBlend[i].renderTargetWriteMask = i == 0 ? uint8_t(RenderColorWriteEnable::ALPHA) : 0;
+      }
+      if (bound_depth) desc.depthTargetFormat = bound_depth->format;
+      desc.depthEnabled = false;
+      desc.depthWriteEnabled = false;
+      pipeline = device->createGraphicsPipeline(desc);
+    }
+    if (!pipeline) return;
+    const uint32_t W = Sz(t->width, t->scale), H = Sz(t->height, t->scale);
+    // Its screen rectangle: the corners of its reach's box (a spot: the cone's), projected.
+    float lo[3], hi[3];
+    if (l.cls == kLsCube) {
+      for (int k = 0; k < 3; k++) lo[k] = l.pos[k] - l.range, hi[k] = l.pos[k] + l.range;
+    } else {
+      const float rad = l.range * std::min(l.tan_half, 3.0f);
+      for (int k = 0; k < 3; k++) {
+        const float c = l.pos[k] + l.dir[k] * l.range, e = rad * std::sqrt(std::max(1.0f - l.dir[k] * l.dir[k], 0.0f));
+        lo[k] = std::min(l.pos[k], c - e), hi[k] = std::max(l.pos[k], c + e);
+        lo[k] = std::max(lo[k], l.pos[k] - l.range), hi[k] = std::min(hi[k], l.pos[k] + l.range);
+      }
+    }
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    bool whole = false;
+    for (int corner = 0; corner < 8 && !whole; corner++) {
+      const float v[3] = {corner & 1 ? hi[0] : lo[0], corner & 2 ? hi[1] : lo[1], corner & 4 ? hi[2] : lo[2]};
+      float c[4];
+      for (int j = 0; j < 4; j++) c[j] = v[0] * taa.vp[j] + v[1] * taa.vp[4 + j] + v[2] * taa.vp[8 + j] + taa.vp[12 + j];
+      if (c[3] < 0.05f) {
+        whole = true;
+        break;
+      }
+      const float px = (c[0] / c[3] * 0.5f + 0.5f) * float(W), py = (0.5f - c[1] / c[3] * 0.5f) * float(H);
+      x0 = std::min(x0, px), x1 = std::max(x1, px), y0 = std::min(y0, py), y1 = std::max(y1, py);
+    }
+    RenderRect rect(0, 0, int32_t(W), int32_t(H));
+    if (!whole) {
+      rect = RenderRect(std::clamp(int32_t(std::floor(x0)) - 2, 0, int32_t(W)), std::clamp(int32_t(std::floor(y0)) - 2, 0, int32_t(H)),
+                        std::clamp(int32_t(std::ceil(x1)) + 2, 0, int32_t(W)), std::clamp(int32_t(std::ceil(y1)) + 2, 0, int32_t(H)));
+      if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    }
+    struct {
+      float inv[16];
+      float light[4], spot[4];
+      uint32_t depth, shadow, size, flags;
+      float misc[4];
+    } push{};
+    static_assert(sizeof(push) == 128);
+    for (int i = 0; i < 16; i++) push.inv[i] = float(ls_inv[i]);
+    for (int k = 0; k < 3; k++) push.light[k] = float(double(l.pos[k]) - ls_eye[k]), push.spot[k] = l.dir[k];
+    push.light[3] = l.range;
+    push.spot[3] = l.tan_half;
+    push.depth = slots[12];
+    push.shadow = l.map->descriptor;
+    push.size = W | H << 16;
+    const float radius = l.cls == kLsCar ? float(REXCVAR_GET(gtav_light_shadow_headlight_blur)) : float(REXCVAR_GET(gtav_light_shadow_blur));
+    push.flags = uint32_t(std::clamp(REXCVAR_GET(gtav_light_shadow_debug), 0, 15)) | (l.cls == kLsCube ? 16u : 0u) |
+                 uint32_t(std::clamp(int(radius * 16.0f + 0.5f), 0, 255)) << 8 | (blit_sampler & 0xFFFF) << 16;
+    push.misc[0] = 1.0f / float(l.cls == kLsCube ? l.map->w / 3 : l.map->w);
+    push.misc[1] = l.near;
+    push.misc[2] = l.fade * l.fade * (3.0f - 2.0f * l.fade) * l.reach;
+    list->setGraphicsPipelineLayout(ls_layout.get());
+    list->setPipeline(pipeline.get());
+    list->setGraphicsDescriptorSet(texture_set.get(), 0);
+    list->setGraphicsDescriptorSet(texture_set.get(), 1);
+    list->setGraphicsDescriptorSet(texture_set.get(), 2);
+    list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+    list->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+    list->setViewports(RenderViewport(0, 0, float(W), float(H)));
+    list->setScissors(rect);
+    list->drawInstanced(3, 1, 0, 0);
+    InvalidateDrawState();
+    ls_alpha = li;
+    ls_stat[3]++;
+  }
   uint64_t rt_draws = 0, rt_skipped = 0;
   static uint32_t SwapWord(uint32_t v, uint32_t endian) {
     switch (endian) {
@@ -3914,8 +4533,9 @@ struct Backend::Impl {
     if (d.ps_hash && !d.ps_use) return void(rt_skip[2]++);
     const bool cutout = (colorcontrol & 0x18) || (d.ps_hash && d.ps_use->kills);
     // Every draw's texture and coordinates (what a ray hits is shaded with them); a cut-out needs them.
+    // (The raster light shadows alone: only the cut-outs' alpha.)
     raytrace::Material material;
-    const bool textured = RtMaterial(f, d, colorcontrol, r, material);
+    const bool textured = (rt_on || cutout) && RtMaterial(f, d, colorcontrol, r, material);
     if (cutout && !textured) return void(rt_skip[(colorcontrol & 0x18) ? 0 : 1]++);
     if (glass && !textured) return;
     if (glass) rt_glass++;
@@ -4079,6 +4699,7 @@ struct Backend::Impl {
     }
     if (!affine(world)) return void(rt_skip[8]++);
     world[3] = world[7] = world[11] = 0.0f, world[15] = 1.0f;
+    if (!rt_on && !RtNearCamera(world, 90.0)) return;  // (the raster light shadows: lights near the camera)
     rt_skip[9]++;
     uint64_t key = 0xCBF29CE484222325ull;
     for (uint64_t v : {uint64_t(sb.address) + sb.offset, uint64_t(sb.stride), uint64_t(e.offset), uint64_t(d.index_address),
@@ -4090,7 +4711,13 @@ struct Backend::Impl {
     const bool caster = cascade || glass || !RtNonCaster(d, world);
     if (!caster) rt_skip[12]++;
     raytrace::SetCaster(caster);
-    if (skinned) return RtSkin(f, d, pos, weights, bones, tkey, world, textured ? &material : nullptr);
+    if (skinned) {
+      const auto c0 = std::chrono::steady_clock::now();
+      RtSkin(f, d, pos, weights, bones, tkey, world, textured ? &material : nullptr);
+      ls_skin_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+      ls_skins++;
+      return;
+    }
     if (!cascade) rt_view_meshes[key] = frame;  // (drawn in view this frame: see RtCascadeCopy)
     if (!cascade) {  // (a mesh drawn once in the world: the shadow cascades' view-projections from it)
       auto [kw, fresh] = rt_mesh_world.try_emplace(key);
@@ -4126,7 +4753,27 @@ struct Backend::Impl {
     const double ew = rt_inv_vp[11];
     if (std::fabs(ew) < 1e-12) return;
     const double dx = world[12] - rt_inv_vp[8] / ew, dy = world[13] - rt_inv_vp[9] / ew, dz = world[14] - rt_inv_vp[10] / ew;
-    if (dx * dx + dy * dy + dz * dz > 120.0 * 120.0) return;
+    const double skin_reach = rt_on ? 120.0 : 60.0;
+    if (dx * dx + dy * dy + dz * dz > skin_reach * skin_reach) return;
+    // (the raster light shadows alone: only near the lights shadowed last frame; a new light's
+    // moving casters come a frame later, while it fades in)
+    if (!rt_on) {
+      bool near_light = false;
+      for (const auto& l : ls_job.lights) {
+        const double lx = world[12] - l.pos[0], ly = world[13] - l.pos[1], lz = world[14] - l.pos[2];
+        const double reach = l.range + 6.0, d2 = lx * lx + ly * ly + lz * lz;
+        if (d2 >= reach * reach) continue;
+        if (!l.cube) {  // (a spot: inside its cone, widened by a body's size)
+          const double z = lx * l.dir[0] + ly * l.dir[1] + lz * l.dir[2];
+          if (z < -4.0) continue;
+          const double side = std::sqrt(std::max(d2 - z * z, 0.0));
+          if (side > std::max(z, 0.0) * l.tan_half + 4.0) continue;
+        }
+        near_light = true;
+        break;
+      }
+      if (!near_light) return;
+    }
     // The mesh's triangles and texture coordinates once (they do not move); its positions each frame.
     auto& topo = rt_skin_topo[key];
     std::vector<float> positions;
@@ -5064,6 +5711,7 @@ struct Backend::Impl {
 #endif
 
   bool fragment_barriers = true;  // --gtav_native_fragment_barriers (live)
+  std::atomic<bool> overlay169{false};  // Backend::Overlay169ThisFrame
 
   bool Init(RenderDevice* dev) {
     device = dev;
@@ -6606,7 +7254,9 @@ struct Backend::Impl {
     DrawRecord rec;
     rt_finish = false;
     rt_ao_target = nullptr;
+    ls_vis = -1;
     if (DrawFront(list, f, d, rec)) {
+      if (ls_vis >= 0 && ls_vis != ls_alpha) LsVisibility(list, rec.slots, ls_vis);
       if (stream) {  // a worker finishes it
         std::memcpy(stream->AppendUser(kUserDraw, sizeof(rec)), &rec, sizeof(rec));
         stream->PublishUser();
@@ -6832,7 +7482,7 @@ struct Backend::Impl {
   std::array<ChunkMark, DeferredCommandList::kMaxChunks + 1> marks;
   std::atomic<uint32_t> mark_chunk{0};
   std::mutex mark_mutex;
-  enum : uint32_t { kUserDraw, kUserDrawSets, kUserReset, kUserChunkBegin, kUserChunkEnd };
+  enum : uint32_t { kUserDraw, kUserDrawSets, kUserReset, kUserChunkBegin, kUserChunkEnd, kUserLsMaps, kUserLsSave, kUserLsRestore };
   static void StreamReplay(void* self, RenderCommandList* target, uint32_t worker, uint32_t kind,
                            const void* payload) {
     Impl& s = *static_cast<Impl*>(self);
@@ -6856,6 +7506,9 @@ struct Backend::Impl {
         rc.draw_state = DrawState{};
         break;
       case kUserChunkEnd: s.ChunkDone(*static_cast<const uint32_t*>(payload)); break;
+      case kUserLsMaps:
+      case kUserLsSave:
+      case kUserLsRestore: LsRun(target, kind, *static_cast<const void* const*>(payload)); break;
     }
   }
   void ChunkDone(uint32_t chunk) {
@@ -7340,9 +7993,13 @@ struct Backend::Impl {
     if (scene_draw && (dc & 4) && rt_survey) RtSurvey(f, d);  // (depth writes: the G-buffer and shadows' casters)
     // Ray-traced shadows: the world's opaque geometry, from the G-buffer and the shadow cascades
     // (which hold what casts a shadow into the view from outside it).
-    if (rt_on && (dc & 4) &&
+    if ((rt_on || (ls_capture && scene_draw)) && (dc & 4) &&
         (scene_draw || (count == 0 && depth && depth->width == 640 && depth->height >= 2560)))
+    {
+      const auto c0 = std::chrono::steady_clock::now();
       RtCapture(f, d, r, !scene_draw, vp.x, vp.y);
+      ls_capture_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+    }
     // Glass (windows, windscreens): blended over the lit scene (src alpha, 1 - src alpha) without
     // writing depth, after the deferred lighting: in the structures as see-through (its texture's
     // alpha and colour dim and tint the rays through it).
@@ -7423,8 +8080,60 @@ struct Backend::Impl {
     // G-buffer target the sun lighting reads): ray-traced visibility in its place.
     // Local lights: their own ray-traced visibility (in the light target's alpha, which their colour
     // blend then uses); the alpha is put back at the first other draw that writes colour.
+    // GTAV_LIGHT_CENSUS=1 (diagnostic): every 300 frames, each deferred light volume of one frame:
+    // shader, kind, range, distance from the camera.
+    static const bool light_census = std::getenv("GTAV_LIGHT_CENSUS") != nullptr;
+    if (light_census && frame % 300 == 0 && d.ps_consts &&
+        (LightVolume(d.ps_hash) || LightVolumeDraw(f, d, r))) {
+      const uint8_t* pc = f.At(d.ps_consts);
+      auto cf = [&](int reg, int k) { return std::bit_cast<float>(be32(pc + reg * 16 + 4 * k)); };
+      float dist = -1.0f;
+      if (taa.has_view_inverse) {
+        const float* e = taa.view_inverse + 12;
+        dist = std::sqrt((cf(137, 0) - e[0]) * (cf(137, 0) - e[0]) + (cf(137, 1) - e[1]) * (cf(137, 1) - e[1]) +
+                         (cf(137, 2) - e[2]) * (cf(137, 2) - e[2]));
+      }
+      REXLOG_INFO("[census] frame {} ps {:016X} vs {:016X} kind {} range {:.1f} dist {:.1f} c141 {:.3g},{:.3g} pos {:.1f},{:.1f},{:.1f} "
+                  "dir {:.2f},{:.2f},{:.2f} cone {:.3f} textures {}",
+                  frame, d.ps_hash, d.vs_hash, cf(141, 0), cf(141, 1), dist, cf(141, 2), cf(141, 3), cf(137, 0), cf(137, 1),
+                  cf(137, 2), cf(138, 0), cf(138, 1), cf(138, 2), cf(142, 0), d.ps_use ? d.ps_use->runs.size() : 0);
+      std::string extra;
+      for (int reg : {130, 131, 132, 133, 134, 135, 139, 140, 142, 143, 144, 145, 146, 147, 150})
+        extra += fmt::format(" c{}=({:.4g},{:.4g},{:.4g},{:.4g})", reg, cf(reg, 0), cf(reg, 1), cf(reg, 2), cf(reg, 3));
+      if (d.fetch) {
+        const uint8_t* fe = f.At(d.fetch);
+        for (uint32_t slot : {7u, 8u, 9u, 11u, 14u}) {
+          const uint32_t w0 = be32(fe + slot * 24), w1 = be32(fe + slot * 24 + 4), w2 = be32(fe + slot * 24 + 8);
+          extra += fmt::format(" s{}=({:08X} base {:08X} fmt {} {}x{})", slot, w0, w1 & ~0xFFFu, w1 & 0x3F,
+                               (w2 & 0x1FFF) + 1, ((w2 >> 13) & 0x1FFF) + 1);
+        }
+      }
+      REXLOG_INFO("[census+] ps {:016X}{}", d.ps_hash, extra);
+    }
     blend0_override = 0;
-    if (rt_on && !stream) {
+    if (ls_on) {
+      const bool light = LightVolumeDraw(f, d, r);
+      if (light && count && color[0] && color[0]->texture && !color[0]->msaa && taa.camera) {
+        if (ls_plan_frame != frame) LsPlan(list, f, d);
+        const uint32_t di = uint32_t(&d - f.draws.data());
+        const int li = di < ls_draw_light.size() ? ls_draw_light[di] : -1;
+        if (li >= 0) {
+          if (ls_segment != color[0]) {
+            LsEndSegment(list);
+            FlushClears(list, color[0]);
+            LsExternal(list, kUserLsSave, color[0]->texture.get());
+            ls_segment = color[0];
+            ls_alpha = -1;
+            ls_stat[4]++;
+          }
+          blend0_override = 0x0001010Au;  // colour: src * dst alpha + dst
+          ls_vis = li;
+        }
+      } else if (!light && count && ls_segment) {
+        LsEndSegment(list);
+      }
+    }
+    if (rt_on && !stream && !ls_on) {
       const bool light = LightVolume(d.ps_hash) || LightVolumeDraw(f, d, r);
       if (light) rt_light_draws++;
       rt_light_ok = false;
@@ -7798,6 +8507,7 @@ struct Backend::Impl {
       std::memcpy(word(130), half, sizeof(half));
     }
     // g_ColorScale[4] at 560: RB_COLOR_INFO exponent bias, and 1/32 for the 16-bit fixed formats.
+    bool color_scaled = false;
     for (uint32_t i = 0; i < 4; i++) {
       static constexpr uint32_t kInfo[4] = {regs::RB_COLOR_INFO, regs::RB_COLOR1_INFO, regs::RB_COLOR2_INFO,
                                             regs::RB_COLOR3_INFO};
@@ -7809,9 +8519,18 @@ struct Backend::Impl {
       if (format == regs::ColorFormat::k16_16 || format == regs::ColorFormat::k16_16_16_16) scale /= 32.0f;
       float v[4] = {scale, scale, scale, scale};
       std::memcpy(word(140 + 4 * i), v, sizeof(v));
+      if (scale != 1.0f && i < count) color_scaled = true;
     }
     uint32_t spec = (colorcontrol & 8) ? 2u : 0u;
-    if ((count ? color[0]->scale : depth ? depth->scale : 1.0f) != 1.0f) spec |= kSpecScaled;
+    if (const float ts = count ? color[0]->scale : depth ? depth->scale : 1.0f; ts != 1.0f) {
+      spec |= kSpecScaled;
+      if (const float q = ts * 16.0f; ts != rs && q == std::round(q) && q >= 1.0f && q < 256.0f)
+        spec |= uint32_t(q) << kSpecScaleShift;
+    }
+    // The pixel shaders' alpha-to-mask clip() and output scale only where the draw needs them
+    // (translated with spec bits since spirv-0.6.0-2): an opaque pipeline then has no discard.
+    if (!REXCVAR_GET(gtav_native_spec_outputs) || *word(133) != 0) spec |= kSpecAlphaToMask;
+    if (!REXCVAR_GET(gtav_native_spec_outputs) || color_scaled) spec |= kSpecColorScale;
 
     // Vertex streams: the layout, the checks that skip a draw, the cache entries DrawBack fills.
     const LayoutMemo& decl = *InternLayout(d);
@@ -7982,6 +8701,15 @@ struct Backend::Impl {
     }
     static const bool sf_log = std::getenv("GTAV_SF_LOG") != nullptr;  // (diagnostic: Scaleform matrices)
     if (sf_log) ScaleformLog(f, d, vp);
+    // Widescreen: 16:9 movies' backdrops and the sniper scope's mask (FullStage169).
+    if (!overlay169.load(std::memory_order_relaxed)) {
+      if (FullStage169(f, d, vp)) {
+        overlay169.store(true, std::memory_order_relaxed);
+        static std::atomic<uint64_t> logged{0};
+        if (logged.exchange(d.ps_hash ^ d.vs_hash) != (d.ps_hash ^ d.vs_hash))
+          REXLOG_INFO("[native] widescreen: 16:9 layer drawn by vs {:016X} ps {:016X}", d.vs_hash, d.ps_hash);
+      }
+    }
     // Widescreen: the minimap's Scaleform frame keeps a 16:9 stage, so at another aspect ratio it is
     // 16:9 / aspect times as wide as at 16:9, from its left; the radar map composite (ps BDD15BDA)
     // is not (it spilled past the frame on a wider screen, left a gap on a 16:10 one). The map is
@@ -10153,6 +10881,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
                       : kTaaScale[taa_preset] == 0.0f ? std::min(1.0f, s.rs)
                                         : std::max(1.0f, std::round(kTaaScale[taa_preset] * s.rs * 16.0f)) / 16.0f;
   s.taa.camera = false;
+  s.overlay169.store(false, std::memory_order_relaxed);
   s.cam_votes_n = 0;
   s.taa.has_view_inverse = false;
   s.taa.resolve_command = ~size_t(0);
@@ -10178,6 +10907,13 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   // Frame generation: the draw that copies the finished 3D image into the HUD's target, the first
   // after the last 1280x720 8_8_8_8 resolve before the frame's final one (see FrameGenState).
   s.rt_on = g_metal && raytrace::Available();
+  s.ls_on = g_metal && REXCVAR_GET(gtav_light_shadows) && !Cutscene() && raytrace::RasterReady();
+  // (the world captured only while lights are shadowed, and for a while after: none lit, e.g. by
+  // day, costs nothing; a light coming on gets its casters from the next frame, as it fades in)
+  s.ls_capture = s.ls_on && s.frame - s.ls_lit_frame < 300;
+  raytrace::SetRasterCapture(s.ls_capture);
+  s.ls_segment = nullptr;
+  s.ls_alpha = -1;
   s.taa.ran = false;
   s.taa.gbuffer_stencil = 0;
   s.fg.captured = false;
@@ -10276,6 +11012,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     REXLOG_INFO("[native] PASSDIAG sequence of frame {}:\n{}", f.index, seq);
   }
   if (s.stream) {  // the draws are all in the stream: wait for them, then the rest of the frame as usual
+    s.LsEndSegment(list);  // (replayed by a worker: the target's alpha back)
     const uint32_t chunk = s.stream->ChunkIndex();
     s.marks[chunk + 1].first_draw = uint32_t(f.draws.size());
     s.StreamUser(Impl::kUserChunkEnd, chunk);
@@ -10288,6 +11025,18 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   }
   const double loop_ms = ms_since(loop_start);
   s.RtEndLights(list);  // (lights were the last colour draws)
+  s.LsEndSegment(list);
+  if (s.ls_on && ++s.ls_stat_frame % 300 == 0) {
+    REXLOG_INFO("[ls] in 300 frames: {} planned ({:.3f} ms each), lights {:.1f} a frame, chosen {:.1f}, maps {:.1f}, "
+                "visibility passes {:.1f}, target saves {:.1f}; capture {:.3f} ms a frame (skinning {:.3f} ms, {:.1f} meshes)",
+                s.ls_stat[0], s.ls_stat[0] ? s.ls_plan_ms / double(s.ls_stat[0]) : 0.0, s.ls_stat[1] / 300.0,
+                s.ls_stat[2] / 300.0, s.ls_stat[5] / 300.0, s.ls_stat[3] / 300.0, s.ls_stat[4] / 300.0,
+                s.ls_capture_ms / 300.0, s.ls_skin_ms / 300.0, s.ls_skins / 300.0);
+    s.ls_capture_ms = s.ls_skin_ms = 0;
+    s.ls_skins = 0;
+    std::fill(std::begin(s.ls_stat), std::end(s.ls_stat), 0);
+    s.ls_plan_ms = 0;
+  }
   s.rt_deferred.clear();
   if (s.rt_view_meshes.size() > 200000) s.rt_view_meshes.clear();
   if (s.rt_skin_topo.size() > 20000) s.rt_skin_topo.clear();
@@ -10688,6 +11437,7 @@ void Backend::Blit(RenderCommandList* list, uint32_t descriptor, RenderFormat ta
 void Backend::SetHudlessForHdr(bool on) { impl_->fg.for_hdr = on; }
 
 bool Backend::SceneThisFrame() const { return impl_->taa.camera; }
+bool Backend::Overlay169ThisFrame() const { return impl_->overlay169.load(std::memory_order_relaxed); }
 
 uint32_t Backend::AmbientShrink(RenderCommandList* list, uint32_t descriptor) {
   return impl_->AmbientShrink(list, descriptor);

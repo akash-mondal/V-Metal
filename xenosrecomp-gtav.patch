@@ -11,10 +11,22 @@ index e59682c..c9592ad 100644
  #include <fmt/core.h>
  #include <string>
 diff --git a/XenosRecomp/shader_common.h b/XenosRecomp/shader_common.h
-index 1c74034..391583b 100644
+index 1c74034..b713362 100644
 --- a/XenosRecomp/shader_common.h
 +++ b/XenosRecomp/shader_common.h
-@@ -26,25 +26,47 @@ struct PushConstants
+@@ -3,6 +3,11 @@
+ 
+ #define SPEC_CONSTANT_R11G11B10_NORMAL  (1 << 0)
+ #define SPEC_CONSTANT_ALPHA_TEST        (1 << 1)
++// GTA V: output work a pipeline may skip, set by the renderer per pipeline. Behind a runtime branch
++// the alpha-to-mask clip() made every opaque pixel shader one that may discard, which costs a tile
++// GPU its early depth test and hidden surface removal.
++#define SPEC_CONSTANT_ALPHA_TO_MASK     (1 << 5)
++#define SPEC_CONSTANT_COLOR_SCALE       (1 << 6)
+ 
+ #ifdef UNLEASHED_RECOMP
+     #define SPEC_CONSTANT_BICUBIC_GI_FILTER (1 << 2)
+@@ -26,25 +31,47 @@ struct PushConstants
  
  [[vk::push_constant]] ConstantBuffer<PushConstants> g_PushConstants;
  
@@ -70,7 +82,7 @@ index 1c74034..391583b 100644
  #endif
  
  Texture2D<float4> g_Texture2DDescriptorHeap[] : register(t0, space0);
-@@ -59,16 +81,54 @@ uint2 getTexture2DDimensions(Texture2D<float4> texture)
+@@ -59,16 +86,54 @@ uint2 getTexture2DDimensions(Texture2D<float4> texture)
      return dimensions;
  }
  
@@ -127,7 +139,7 @@ index 1c74034..391583b 100644
  }
  
  float w0(float a)
-@@ -135,17 +195,24 @@ float4 tfetch2DBicubic(uint resourceDescriptorIndex, uint samplerDescriptorIndex
+@@ -135,17 +200,24 @@ float4 tfetch2DBicubic(uint resourceDescriptorIndex, uint samplerDescriptorIndex
      float h1y = h1(fy);
  
      float4 r =
@@ -157,7 +169,7 @@ index 1c74034..391583b 100644
  }
  
  struct CubeMapData
-@@ -156,7 +223,54 @@ struct CubeMapData
+@@ -156,7 +228,54 @@ struct CubeMapData
  
  float4 tfetchCube(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, inout CubeMapData cubeMapData)
  {
@@ -213,7 +225,7 @@ index 1c74034..391583b 100644
  }
  
  float4 tfetchR11G11B10(uint4 value)
-@@ -180,6 +294,116 @@ float4 tfetchTexcoord(uint swappedTexcoords, float4 value, uint semanticIndex)
+@@ -180,6 +299,116 @@ float4 tfetchTexcoord(uint swappedTexcoords, float4 value, uint semanticIndex)
      return (swappedTexcoords & (1ull << semanticIndex)) != 0 ? value.yxwz : value;
  }
  
@@ -331,7 +343,7 @@ index 1c74034..391583b 100644
  {
      uint index = cubeMapData.cubeMapIndex;
 diff --git a/XenosRecomp/shader_recompiler.cpp b/XenosRecomp/shader_recompiler.cpp
-index 698a418..a8a13b5 100644
+index 698a418..bc6577b 100644
 --- a/XenosRecomp/shader_recompiler.cpp
 +++ b/XenosRecomp/shader_recompiler.cpp
 @@ -17,12 +17,12 @@ static constexpr const char* USAGE_TYPES[] =
@@ -951,7 +963,7 @@ index 698a418..a8a13b5 100644
              if (shouldReturn)
              {
                  if (isPixelShader)
-@@ -1804,11 +2019,47 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
+@@ -1804,11 +2019,62 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
                      out += '{';
  
                      indent();
@@ -972,8 +984,11 @@ index 698a418..a8a13b5 100644
 +                    // with its quad position's 2-bit offset, index = y low bit | x high bit (Xenia's 1-sample path).
 +                    if (pixelOutputs & PIXEL_SHADER_OUTPUT_COLOR0)
 +                    {
++                        // Only in pipelines with the spec bit (alpha-to-mask on): without it the
++                        // pipeline compiles with no discard at all.
++                        specConstantsMask |= SPEC_CONSTANT_ALPHA_TO_MASK;
 +                        indent();
-+                        out += "[branch] if (g_AlphaToMask != 0)";
++                        out += "if ((g_SpecConstants() & SPEC_CONSTANT_ALPHA_TO_MASK) != 0 && g_AlphaToMask != 0)";
 +                        indent();
 +                        out += '{';
 +                        indent();
@@ -988,19 +1003,31 @@ index 698a418..a8a13b5 100644
 +
 +                    // GTA V: per-target output scale (render-target exponent bias and the 1/32
 +                    // of the Xenos fixed-point 16-bit formats, stored as SNORM on the host).
-+                    for (uint32_t i = 0; i < 4; i++)
++                    // Only in pipelines with the spec bit (a target with a scale other than 1).
++                    if (pixelOutputs & (PIXEL_SHADER_OUTPUT_COLOR0 | PIXEL_SHADER_OUTPUT_COLOR1 |
++                                        PIXEL_SHADER_OUTPUT_COLOR2 | PIXEL_SHADER_OUTPUT_COLOR3))
 +                    {
-+                        if (pixelOutputs & (PIXEL_SHADER_OUTPUT_COLOR0 << i))
++                        specConstantsMask |= SPEC_CONSTANT_COLOR_SCALE;
++                        indent();
++                        out += "if (g_SpecConstants() & SPEC_CONSTANT_COLOR_SCALE)";
++                        indent();
++                        out += '{';
++                        for (uint32_t i = 0; i < 4; i++)
 +                        {
-+                            indent();
-+                            println("oC{0} *= g_ColorScale({0});", i);
++                            if (pixelOutputs & (PIXEL_SHADER_OUTPUT_COLOR0 << i))
++                            {
++                                indent();
++                                println("\toC{0} *= g_ColorScale({0});", i);
++                            }
 +                        }
++                        indent();
++                        out += "}\n";
 +                    }
 +
                  #ifdef UNLEASHED_RECOMP
                      specConstantsMask |= SPEC_CONSTANT_ALPHA_TO_COVERAGE;
  
-@@ -1832,7 +2083,9 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
+@@ -1832,7 +2098,9 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
                      if (!hasMtxProjection)
                  #endif
                      {
@@ -1011,7 +1038,7 @@ index 698a418..a8a13b5 100644
                      }
                  }
  
-@@ -1884,5 +2137,8 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
+@@ -1884,5 +2152,8 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
          out += "\toPos.xy += g_HalfPixelOffset * oPos.w;\n";
  #endif
  
