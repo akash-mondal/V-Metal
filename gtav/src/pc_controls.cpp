@@ -549,6 +549,13 @@ REX_HOOK_RAW(sub_82CE9CA8) {
             }
             REXLOG_INFO("[controls] debug find {}: {}", arg, hits);
           }
+          if (cmd == "memdump") {  // "memdump <hex address> <hex size>": guest memory to logs/mem_<address>.bin
+            const uint32_t a = uint32_t(std::strtoul(arg.c_str(), nullptr, 16)), n = uint32_t(std::strtoul(rest.c_str(), nullptr, 16));
+            std::vector<uint8_t> buf(n);
+            if (gtav::native::SafeReadMemory(buf.data(), base + a, n))
+              if (FILE* f = std::fopen(fmt::format("logs/mem_{:08X}.bin", a).c_str(), "wb")) std::fwrite(buf.data(), 1, n, f), std::fclose(f);
+            REXLOG_INFO("[controls] debug memdump {:08X}+{:X}", a, n);
+          }
           if (cmd == "words") {  // "words <hex address>": 64 words there
             const uint32_t at = uint32_t(std::strtoul(arg.c_str(), nullptr, 16));
             std::string words;
@@ -656,6 +663,14 @@ REX_HOOK_RAW(sub_82CE9CA8) {
 
           if (cmd == "ammo")  // carbine rifle rounds left (did scripted firing shoot?)
             REXLOG_INFO("[controls] debug ammo: {}", Call(ctx, base, sub_82D574F8, {ped, Joaat("WEAPON_CARBINERIFLE")}));
+          if (cmd == "epos") {  // "epos <hex entity>": an entity's position and heading
+            const uint32_t e = uint32_t(std::strtoul(arg.c_str(), nullptr, 16));
+            uint32_t xyz[3];
+            CallVector(ctx, base, sub_82C9ADD8, {e, 1}, xyz);
+            REXLOG_INFO("[controls] debug epos {:08X}: {:.2f} {:.2f} {:.2f} heading {:.1f}", e, std::bit_cast<float>(xyz[0]),
+                        std::bit_cast<float>(xyz[1]), std::bit_cast<float>(xyz[2]),
+                        std::bit_cast<float>(Call(ctx, base, sub_82C9AF18, {e})));
+          }
           if (cmd == "pos") {  // the player's position (respawn checks: it jumps to a hospital)
             uint32_t xyz[3];
             CallVector(ctx, base, sub_82C9ADD8, {ped, 1}, xyz);

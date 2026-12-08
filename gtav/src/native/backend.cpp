@@ -9819,12 +9819,20 @@ struct Backend::Impl {
     bool linear;
     uint64_t size;
   };
+  // Every small format the game resolves: its CPU reads some of them back. The ocean's wave-sim
+  // origin is a 1x1 32_32_FLOAT resolve: without it the CPU's water height (boats, swimming,
+  // buoyancy) had no waves and the sim's foam and wakes were placed around the map origin.
   static bool GuestLayoutOf(const ResolvedTexture& r, GuestLayout* g) {
     switch (r.format) {
       case RenderFormat::R16G16B16A16_FLOAT: g->mode = 0, g->bpp_log2 = 3; break;
       case RenderFormat::R8G8B8A8_UNORM: g->mode = 1, g->bpp_log2 = 2; break;
       case RenderFormat::R32_FLOAT: g->mode = 2, g->bpp_log2 = 2; break;
       case RenderFormat::R16G16_FLOAT: g->mode = 3, g->bpp_log2 = 2; break;
+      case RenderFormat::R16G16_SNORM: g->mode = 5, g->bpp_log2 = 2; break;
+      case RenderFormat::R16_FLOAT: g->mode = 6, g->bpp_log2 = 1; break;  // (two texels per thread)
+      case RenderFormat::R32G32_FLOAT: g->mode = 7, g->bpp_log2 = 3; break;
+      case RenderFormat::R8G8_UNORM: g->mode = 8, g->bpp_log2 = 1; break;  // (two texels per thread)
+      case RenderFormat::R8_UNORM: g->mode = 9, g->bpp_log2 = 0; break;    // (four texels per thread)
       default: return false;
     }
     const uint32_t* w = r.fetch_words;
@@ -10023,6 +10031,11 @@ struct Backend::Impl {
     if (map_r8) {
       g = {4, 0, 128, 0, false, 128 * 128};
     } else if (!GuestLayoutOf(r, &g)) {
+      // (the CPU may read it: a format to add to GuestLayoutOf; once per address and format)
+      static std::set<uint64_t> seen;
+      if (seen.insert(uint64_t(address) << 8 | uint32_t(r.format)).second)
+        REXLOG_WARN("[native] resolve {:08X} {}x{} format {} not written back to guest memory", address, r.width,
+                    r.height, uint32_t(r.format));
       return;
     }
     if (!writeback_buffer) {
