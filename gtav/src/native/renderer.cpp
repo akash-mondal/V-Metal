@@ -2323,12 +2323,6 @@ void SetPlayerPose(float x, float y, float z, float heading, int context) {
   Renderer::player_pose_.store({x, y, z, heading, context, true});
 }
 void DumpFromGuestFrame(uint64_t frame) { g_dump_from_guest.store(frame, std::memory_order_relaxed); }
-static std::atomic<bool> g_cutscene{false};
-void SetCutscene(bool playing) { g_cutscene.store(playing, std::memory_order_relaxed); }
-bool Cutscene() { return g_cutscene.load(std::memory_order_relaxed); }
-static std::atomic<bool> g_interior{false};
-void SetInterior(bool inside) { g_interior.store(inside, std::memory_order_relaxed); }
-bool Interior() { return g_interior.load(std::memory_order_relaxed); }
 
 }  // namespace gtav::native
 

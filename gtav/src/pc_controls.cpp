@@ -247,8 +247,6 @@ void FixTvAudio(PPCContext& ctx, uint8_t* base) {
   const bool ok = Load32(base, kBinkSoundSystem) == kMixerSoundSystem;
   REXLOG_INFO("[controls] tv audio: video sound {}", ok ? "now goes through the game's 3D mixer" : "init did not switch");
 }
-constexpr uint32_t kIsCutscenePlaying = 0x82C78AA0;  // IS_CUTSCENE_PLAYING()
-constexpr uint32_t kGetInteriorFromEntity = 0x82CAFD18;  // GET_INTERIOR_FROM_ENTITY(entity): 0 outdoors
 constexpr uint32_t kCreateCheckpoint = 0x82C7CAF8;   // CREATE_CHECKPOINT(type, pos, next, radius, rgba, 0)
 constexpr uint32_t kDrawMarker = 0x82CB56D8;         // DRAW_MARKER(type, pos, dir, rot, scale, rgba, ...)
 int g_marker = -1;           // "marker [type]": a yellow mission marker drawn ahead of the player
@@ -451,23 +449,6 @@ REX_HOOK_RAW(sub_82CE9CA8) {
       rex::input::mnk::InjectMouseMotion(g_look[0], g_look[1]);
     }
     FixTvAudio(ctx, base);
-    {  // (the renderer's light shadows rest during cutscenes)
-      static bool cut = false;
-      const bool now_cut = (Call(ctx, base, At(base, kIsCutscenePlaying), {}) & 0xFF) != 0;
-      if (now_cut != cut) {
-        cut = now_cut;
-        gtav::native::SetCutscene(cut);
-        REXLOG_INFO("[controls] cutscene {}", cut ? "playing" : "over");
-      }
-      // (and indoors: interiors keep their own lighting)
-      static bool inside = false;
-      const bool now_inside = Call(ctx, base, At(base, kGetInteriorFromEntity), {ped}) != 0;
-      if (now_inside != inside) {
-        inside = now_inside;
-        gtav::native::SetInterior(inside);
-        REXLOG_INFO("[controls] {}", inside ? "indoors" : "outdoors");
-      }
-    }
     if (g_marker >= 0) {  // (scripts draw markers every frame)
       const auto F = [](float f) { return std::bit_cast<uint32_t>(f); };
       Call(ctx, base, At(base, kDrawMarker),

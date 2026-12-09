@@ -21,31 +21,6 @@ namespace gtav::native::raytrace {
 // The device has hardware ray tracing (and --gtav_rt_shadows is on).
 bool Available();
 
-// Raster shadows for the game's unshadowed local lights (lamps, vehicle headlights), any Metal GPU.
-// The world is captured as for the ray tracing (AddInstance, AddDynamic) while SetRasterCapture is
-// on; RenderLightShadows draws it from each chosen light into its map (R16F, distance / range, the
-// nearest caster: 1.0 where nothing is), which the backend's visibility pass reads.
-bool RasterReady();
-void SetRasterCapture(bool on);
-struct LightShadowJob {
-  struct Light {
-    void* texture = nullptr;  // MTLTexture (plume's): a spot's frustum, or 6 cube faces in a 3x2 grid
-    bool cube = false;
-    double pos[3] = {};       // world
-    float dir[3] = {0, 0, -1};
-    float tan_half = 1.0f;    // a spot's half angle (its map covers it)
-    float near = 0.3f;        // casters closer than this (along the view) are left out (the lamp's housing)
-    float range = 10.0f;
-    float own[4] = {};        // xyz: a point inside the light's own vehicle (w > 0): its meshes there cast none
-  };
-  std::vector<Light> lights;
-  float planes[4][4] = {};    // the camera frustum's side planes (world): instances in view and not drawn go
-  uint64_t frame = 0;
-};
-void RenderLightShadows(plume::RenderCommandList* list, const LightShadowJob& job);
-// The light target before the shadowed lights (they use its alpha), and its alpha put back after.
-void SaveLightTarget(plume::RenderCommandList* list, plume::RenderTexture* target);
-void RestoreLightTarget(plume::RenderCommandList* list, plume::RenderTexture* target);
 // --gtav_rt_hybrid: BeginSunShadows/FinishSunShadows in place of ApplySunShadows.
 bool Hybrid();
 
