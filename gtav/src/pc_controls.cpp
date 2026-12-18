@@ -112,6 +112,8 @@ bool g_drivelog = false;  // "drivelog" debug command
 // "look <dx> <dy>": that much mouse look, spread over the next 30 checks (~1 s), for camera
 // angles in scripted runs (a hidden window gets no mouse).
 float g_look[2] = {};
+int g_sweep_steps = 0, g_sweep_total = 0;  // "sweep": camera pitch up and down
+float g_sweep_amp = 30.0f, g_sweep_period = 60.0f;
 int g_look_steps = 0;
 // "key <hex virtual key> [checks]": that key held for ~0.1 s, or that many ~30 ms checks (e.g.
 // "key 50": P, the pause menu; "key 57 600": W, driving forward for ~18 s).
@@ -444,6 +446,12 @@ REX_HOOK_RAW(sub_82CE9CA8) {
       REXLOG_INFO("[controls] {} layout", kNames[int(context)]);
     }
     if (g_key_steps > 0 && --g_key_steps == 0) rex::input::mnk::InjectKey(g_key, false);
+    if (g_sweep_steps > 0) {
+      static const uint32_t pitch_fn = NativeByName(base, "set_gameplay_cam_relative_pitch");
+      const float t = float(g_sweep_total - g_sweep_steps--);
+      const float pitch = -10.0f + g_sweep_amp * std::sin(t * 6.2831853f / g_sweep_period);
+      if (pitch_fn) Call(ctx, base, At(base, pitch_fn), {std::bit_cast<uint32_t>(pitch), std::bit_cast<uint32_t>(1.0f)});
+    }
     if (g_look_steps > 0) {
       g_look_steps--;
       rex::input::mnk::InjectMouseMotion(g_look[0], g_look[1]);
@@ -730,6 +738,17 @@ REX_HOOK_RAW(sub_82CE9CA8) {
             const uint64_t at = gtav::native::GuestFrame() + 1;
             gtav::native::DumpFromGuestFrame(at);
             REXLOG_INFO("[controls] debug snapdump: pitch {} then {} frames dumped from guest frame {}", arg, frames, at);
+          }
+          if (cmd == "sweep") {  // "sweep <ticks> [amplitude deg] [period ticks]": camera pitch up/down each game tick
+            g_sweep_total = g_sweep_steps = std::max(1, std::atoi(arg.c_str()));
+            std::istringstream r(rest);
+            float a = 0, per = 0;
+            if (r >> a) g_sweep_amp = a;
+            if (r >> per) g_sweep_period = per;
+          }
+          if (cmd == "shots") {  // "shots <n>": a screenshot of each of the next n frames (flicker tests)
+            gtav::native::ShotBurst(std::max(1, std::atoi(arg.c_str())));
+            REXLOG_INFO("[controls] debug shots: {}", arg);
           }
           if (cmd == "addr") {  // "addr name1 name2 ...": script command handlers, not called
             std::string names;

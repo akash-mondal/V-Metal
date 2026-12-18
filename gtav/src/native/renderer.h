@@ -44,5 +44,7 @@ void RequestCapture();
 void SetPlayerPose(float x, float y, float z, float heading, int context);
 // Debug (snapdump): a frame dump starting at this guest frame (gtav_native_dump_frames frames).
 void DumpFromGuestFrame(uint64_t frame);
+// Debug (shots): a screenshot of each of the next frames (into the shot folder).
+void ShotBurst(int frames);
 
 }  // namespace gtav::native

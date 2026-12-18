@@ -232,6 +232,7 @@ struct PlayerPose {
 };
 
 static std::atomic<uint64_t> g_dump_from_guest{0};  // (DumpFromGuestFrame)
+static std::atomic<int> g_shot_burst{0};            // (ShotBurst)
 
 class Renderer {
  public:
@@ -1824,6 +1825,12 @@ class Renderer {
   }
 
   bool WantShot(uint64_t index) {
+    if (g_shot_burst.load(std::memory_order_relaxed) > 0) {
+      g_shot_burst.fetch_sub(1, std::memory_order_relaxed);
+      std::error_code ec;
+      std::filesystem::create_directories(ShotDir(), ec);
+      return true;
+    }
     if (key_shot_.exchange(false)) {
       std::error_code ec;
       std::filesystem::create_directories(ShotDir(), ec);
@@ -2323,6 +2330,7 @@ void SetPlayerPose(float x, float y, float z, float heading, int context) {
   Renderer::player_pose_.store({x, y, z, heading, context, true});
 }
 void DumpFromGuestFrame(uint64_t frame) { g_dump_from_guest.store(frame, std::memory_order_relaxed); }
+void ShotBurst(int frames) { g_shot_burst.store(frames, std::memory_order_relaxed); }
 
 }  // namespace gtav::native
 

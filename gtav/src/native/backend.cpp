@@ -9339,7 +9339,18 @@ struct Backend::Impl {
       return;
     }
     Transition(list, r.texture.get(), RenderTextureLayout::SHADER_READ);
-    list->barriers(RenderBarrierStage::COMPUTE, RenderBufferBarrier(buffer, RenderBufferAccess::WRITE));
+    // The compute reads the resolve's texture: it waits for the copy or pass that wrote it.
+    // Transition's barrier is for the graphics and copy stages only (and none when the texture
+    // was already SHADER_READ), so on Metal the dispatch could run while the resolve still wrote
+    // and pick up old texels. The water's 80x45 tile records (0473E000, read as vertex data)
+    // then had stale 8x4-tile blocks: dark olive 128x64 rectangles and bands at canal edges
+    // while the camera moved. GTAV_NO_WB_TEX_BARRIER=1: the old behaviour (A/B).
+    static const bool no_tex_barrier = std::getenv("GTAV_NO_WB_TEX_BARRIER") != nullptr;
+    if (no_tex_barrier)
+      list->barriers(RenderBarrierStage::COMPUTE, RenderBufferBarrier(buffer, RenderBufferAccess::WRITE));
+    else
+      list->barriers(RenderBarrierStage::COMPUTE, RenderBufferBarrier(buffer, RenderBufferAccess::WRITE),
+                     RenderTextureBarrier(r.texture.get(), RenderTextureLayout::SHADER_READ));
     pass_end = "writeback compute";
     list->setFramebuffer(nullptr);
     PassStamp(list, "writeback compute");
