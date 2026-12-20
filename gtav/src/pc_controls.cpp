@@ -427,9 +427,170 @@ void ApplyDrawDistances(PPCContext& ctx, uint8_t* base) {
   }
 }
 
+// Game state for the iOS touch controls (native/touch_controls.h), from script commands looked up by
+// name. The lookup scans guest memory once for all of them, on its own thread; until it is done the
+// controls get the on-foot layout.
+enum TouchNative {
+  kPlayerId, kIsPlayerControlOn, kIsCutscenePlaying, kIsWarningMessageActive, kIsPauseMenuActive,
+  kIsPedRunningMobilePhoneTask, kIsPedInAnyHeli, kIsPedInAnyPlane, kIsHelpMessageBeingDisplayed, kGetEntityModel,
+  kIsSpecialAbilityUnlocked, kIsSpecialAbilityEnabled, kIsSpecialAbilityActive, kIsSpecialAbilityMeterFull,
+  kGetPedInVehicleSeat, kIsVehicleAttachedToTrailer, kIsScreenFadedOut, kGetCamHeading, kSetCamHeading,
+  kGetCamPitch, kSetCamPitch, kIsPlayerFreeAiming, kTouchNativeCount
+};
+constexpr const char* kTouchNativeNames[kTouchNativeCount] = {
+    "player_id", "is_player_control_on", "is_cutscene_playing", "is_warning_message_active", "is_pause_menu_active",
+    "is_ped_running_mobile_phone_task", "is_ped_in_any_heli", "is_ped_in_any_plane", "is_help_message_being_displayed",
+    "get_entity_model", "is_special_ability_unlocked", "is_special_ability_enabled", "is_special_ability_active",
+    "is_special_ability_meter_full", "get_ped_in_vehicle_seat", "is_vehicle_attached_to_trailer", "is_screen_faded_out",
+    "get_gameplay_cam_relative_heading", "set_gameplay_cam_relative_heading", "get_gameplay_cam_relative_pitch",
+    "set_gameplay_cam_relative_pitch", "is_player_free_aiming"};
+uint32_t g_touch_natives[kTouchNativeCount] = {};
+std::atomic<int> g_touch_natives_state{0};  // 0 not started, 1 scanning, 2 done
+
+void ResolveTouchNatives(uint8_t* base) {
+  uint32_t want[kTouchNativeCount];
+  for (int i = 0; i < kTouchNativeCount; ++i) want[i] = Joaat(kTouchNativeNames[i]);
+  std::vector<uint8_t> chunk(1u << 20);
+  int left = kTouchNativeCount;
+  for (uint64_t a = 0x40000000; a < 0x100000000ull && left; a += chunk.size()) {
+    if (a >= 0x80000000ull && a < 0x82000000ull) continue;
+    if (!gtav::native::SafeReadMemory(chunk.data(), base + a, chunk.size())) continue;
+    for (size_t o = 0; o + 4 <= chunk.size() && left; o += 4) {
+      const uint32_t v = uint32_t(chunk[o]) << 24 | uint32_t(chunk[o + 1]) << 16 | uint32_t(chunk[o + 2]) << 8 | chunk[o + 3];
+      for (int k = 0; k < kTouchNativeCount; ++k) {
+        if (v != want[k] || g_touch_natives[k]) continue;
+        const uint32_t at = uint32_t(a + o);
+        for (uint32_t i = 0; i < 7; i++) {
+          const uint32_t node = at - 0x24 - 4 * i, count = Load32(base, node + 0x20);
+          const uint32_t handler = Load32(base, node + 4 + 4 * i);
+          if (i < count && count <= 7 && handler >= 0x82210000 && handler < 0x83F50000) {
+            g_touch_natives[k] = handler;
+            left--;
+            break;
+          }
+        }
+      }
+    }
+  }
+  gtav::native::touch::SetNativeCamera(g_touch_natives[kGetCamHeading] && g_touch_natives[kSetCamHeading] &&
+                                        g_touch_natives[kGetCamPitch] && g_touch_natives[kSetCamPitch]);
+  std::string missing;
+  for (int i = 0; i < kTouchNativeCount; ++i)
+    if (!g_touch_natives[i]) missing += fmt::format(" {}", kTouchNativeNames[i]);
+  REXLOG_INFO("[touch] script commands found: {} of {}{}{}", int(kTouchNativeCount) - left, int(kTouchNativeCount),
+              missing.empty() ? "" : "; missing:", missing);
+  g_touch_natives_state = 2;
+}
+
+uint32_t g_touch_player = 0;
+int g_swipe_test_frames = 0;  // debug "swipe <dx> <dy> <frames>": camera swipes as the touch controls send them
+float g_swipe_test[2] = {};
+
+// Swipe camera: the queued finger travel (touch_controls.cpp) turns the gameplay camera directly, once
+// per guest frame, as a mouse would: no stick acceleration in between. Slower while aiming.
+void TouchCamera(PPCContext& ctx, uint8_t* base) {
+  static uint64_t last = 0;
+  const uint64_t frame = gtav::native::GuestFrame();
+  if (frame == last || g_touch_natives_state.load() != 2 || !g_touch_natives[kSetCamHeading]) return;
+  last = frame;
+  if (g_swipe_test_frames > 0) {
+    g_swipe_test_frames--;
+    PGQueueCameraSwipe(g_swipe_test[0], g_swipe_test[1]);
+  }
+  float dx, dy;
+  if (!gtav::native::touch::TakeCameraSwipe(&dx, &dy)) return;
+  const auto N = [&](TouchNative n, std::initializer_list<uint32_t> args) {
+    return Call(ctx, base, At(base, g_touch_natives[n]), args);
+  };
+  const auto F = [](float f) { return std::bit_cast<uint32_t>(f); };
+  // Swipe units are points times the camera speed setting (3 by default): 400 points ~ 90 degrees.
+  float k = 0.075f;
+  if (g_touch_natives[kIsPlayerFreeAiming] && (N(kIsPlayerFreeAiming, {g_touch_player}) & 0xFF)) k *= 0.6f;
+  if (dx != 0.0f) {
+    float heading = std::bit_cast<float>(N(kGetCamHeading, {})) - dx * k;
+    while (heading > 180.0f) heading -= 360.0f;
+    while (heading < -180.0f) heading += 360.0f;
+    N(kSetCamHeading, {F(heading)});
+  }
+  // The pitch reads back a few degrees below what was set (about 2.8 on foot), so adding to the value
+  // read each frame drifted down: the difference is learned while the finger keeps moving.
+  static float pitch_offset = 2.8f, pitch_set = 0.0f;
+  static uint64_t pitch_frame = 0;
+  const float pitch_now = std::bit_cast<float>(N(kGetCamPitch, {}));
+  if (pitch_frame && frame - pitch_frame <= 2) pitch_offset += ((pitch_set - pitch_now) - pitch_offset) * 0.5f;
+  if (dy != 0.0f || (pitch_frame && frame - pitch_frame <= 2)) {
+    pitch_set = std::clamp(pitch_now + pitch_offset + dy * k, -70.0f, 60.0f);
+    N(kSetCamPitch, {F(pitch_set), F(1.0f)});
+    pitch_frame = frame;
+  }
+}
+
+void UpdateTouchState(PPCContext& ctx, uint8_t* base, uint32_t ped, InputContext context) {
+  namespace touch = gtav::native::touch;
+  if (!touch::GameStateWanted()) return;
+  if (g_touch_natives_state.load() == 0) {
+    g_touch_natives_state = 1;
+    std::thread([base] { ResolveTouchNatives(base); }).detach();
+  }
+  if (g_touch_natives_state.load() != 2) return;
+  const auto N = [&](TouchNative n, std::initializer_list<uint32_t> args) -> uint32_t {
+    return g_touch_natives[n] ? Call(ctx, base, At(base, g_touch_natives[n]), args) : 0;
+  };
+  const auto B = [&](TouchNative n, std::initializer_list<uint32_t> args, bool missing = false) -> bool {
+    return g_touch_natives[n] ? (N(n, args) & 0xFF) != 0 : missing;
+  };
+  touch::GameState s;
+  const uint32_t player = N(kPlayerId, {});
+  g_touch_player = player;
+  const bool aircraft = context == InputContext::kAircraft;
+  switch (context) {  // the port's numbering: the PC game's vehicle type + 1
+    case InputContext::kCar: s.context = 1; break;
+    case InputContext::kBike: s.context = 12; break;
+    case InputContext::kBicycle: s.context = 13; break;
+    case InputContext::kBoat: s.context = 14; break;
+    case InputContext::kSub: s.context = 16; break;
+    case InputContext::kAircraft: s.context = B(kIsPedInAnyPlane, {ped}) && !B(kIsPedInAnyHeli, {ped}) ? 2 : 9; break;
+    default: s.context = 0; break;
+  }
+  s.status = 0;
+  if (!B(kIsPlayerControlOn, {player}, true)) s.status |= 1;
+  if (B(kIsPedRunningMobilePhoneTask, {ped})) s.status |= 2;  // the phone is out
+  const bool cutscene = B(kIsCutscenePlaying, {});
+  if (cutscene || B(kIsScreenFadedOut, {})) s.status |= 4;
+  if (cutscene) s.status |= 64;
+  if (B(kIsWarningMessageActive, {})) s.status |= 8;
+  s.pause_menu = B(kIsPauseMenuActive, {});
+  auto& h = s.hints;
+  h.pedModel = N(kGetEntityModel, {ped});
+  if (s.context) {
+    if (const uint32_t vehicle = Call(ctx, base, sub_82D0C510, {ped, 0})) {
+      h.vehicleModel = N(kGetEntityModel, {vehicle});
+      if (g_touch_natives[kGetPedInVehicleSeat]) h.passenger = N(kGetPedInVehicleSeat, {vehicle, uint32_t(-1)}) != ped;
+      h.trailerAttached = B(kIsVehicleAttachedToTrailer, {vehicle});
+    }
+  }
+  // Special ability: Michael and Trevor anywhere on foot or driving, Franklin only driving a car or a bike.
+  const bool franklin = h.pedModel == Joaat("player_one");
+  const bool lead = h.pedModel == Joaat("player_zero") || franklin || h.pedModel == Joaat("player_two");
+  const bool usable = franklin ? (s.context == 1 || s.context == 12) : !aircraft;
+  if (lead && usable && B(kIsSpecialAbilityUnlocked, {h.pedModel}) && B(kIsSpecialAbilityEnabled, {player}, true)) {
+    h.specialShown = true;
+    h.specialActive = B(kIsSpecialAbilityActive, {player});
+    const bool full = B(kIsSpecialAbilityMeterFull, {player});
+    h.specialFill = full ? 1.0f : 0.0f;
+    h.specialReady = !h.specialActive;
+  }
+  h.helpShown = B(kIsHelpMessageBeingDisplayed, {});
+  touch::PublishGameState(s);
+}
+
 REX_HOOK_RAW(sub_82CE9CA8) {
   const uint32_t call = ctx.r3.u32;
   __imp__sub_82CE9CA8(ctx, base);
+  if (!g_busy.exchange(true)) {
+    TouchCamera(ctx, base);
+    g_busy = false;
+  }
   const auto now = std::chrono::steady_clock::now();
   int request = rex::input::mnk::TakeWeaponRequest();
   if (!request && now < g_next_check) return;
@@ -462,6 +623,7 @@ REX_HOOK_RAW(sub_82CE9CA8) {
       rex::input::mnk::InjectMouseMotion(g_look[0], g_look[1]);
     }
     FixTvAudio(ctx, base);
+    UpdateTouchState(ctx, base, ped, context);
     if (g_marker >= 0) {  // (scripts draw markers every frame)
       const auto F = [](float f) { return std::bit_cast<uint32_t>(f); };
       Call(ctx, base, At(base, kDrawMarker),
@@ -706,6 +868,12 @@ REX_HOOK_RAW(sub_82CE9CA8) {
           // "native NAME args...": any script command by name; args "ped", "veh", floats (with a
           // '.') or integers. "boom [count]": explosions 6-14 m around the player (made
           // invincible), cycling types: worst-case scenes for frame pacing tests.
+          if (cmd == "swipe") {  // "swipe <dx> <dy> <frames>"
+            std::istringstream r(rest);
+            g_swipe_test[0] = std::strtof(arg.c_str(), nullptr);
+            r >> g_swipe_test[1] >> g_swipe_test_frames;
+            REXLOG_INFO("[touch] debug swipe {} {} for {} frames", g_swipe_test[0], g_swipe_test[1], g_swipe_test_frames);
+          }
           if (cmd == "native") {
             const uint32_t fn = NativeByName(base, arg);
             std::vector<uint32_t> args;

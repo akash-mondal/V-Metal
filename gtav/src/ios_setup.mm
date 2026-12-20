@@ -419,6 +419,30 @@ extern "C" int gtav_ios_thermal_state() { return int(NSProcessInfo.processInfo.t
 // (0 nominal .. 3 critical), cb(1, 0) on a memory warning. 11-27: three long runs on the 13 mini
 // ended with no crash or jetsam report after 11-20 minutes, hot, with 650-690 MB of headroom in
 // the last memory line; the log did not say what the system saw in the seconds before.
+// The situational touch controls (ios_touch/TouchHost.swift) over the game's window, once it exists:
+// called from the touch device (native/touch_controls.cpp) on any thread; retried until a window shows.
+extern "C" void VMTouchAttach(void* window);
+extern "C" void gtav_ios_attach_touch() {
+  static std::atomic<bool> asked{false};
+  if (asked.exchange(true)) return;
+  __block void (^attempt)(void);
+  __block int tries = 0;
+  attempt = ^{
+    UIWindow* window = nil;
+    for (UIScene* scene in UIApplication.sharedApplication.connectedScenes)
+      if ([scene isKindOfClass:UIWindowScene.class])
+        for (UIWindow* w in ((UIWindowScene*)scene).windows)
+          if (w.isKeyWindow) window = w;
+    if (window && window.rootViewController) {
+      VMTouchAttach((__bridge void*)window);
+      attempt = nil;
+    } else if (++tries < 60) {
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), attempt);
+    }
+  };
+  dispatch_async(dispatch_get_main_queue(), attempt);
+}
+
 extern "C" void gtav_ios_watch_system(void (*cb)(int kind, int value)) {
   static std::atomic<bool> once{false};
   if (once.exchange(true)) return;

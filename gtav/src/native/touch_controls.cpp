@@ -9,17 +9,23 @@
 
 #include "menu.h"
 #include "renderer.h"
+#include "safe_read.h"
+
+#include <rex/system/kernel_state.h>
+#include <rex/system/xmemory.h>
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
 
 #include <rex/cvar.h>
+#include <rex/logging.h>
 #include <rex/input/input_driver.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -44,6 +50,22 @@ REXCVAR_DEFINE_DOUBLE(gtav_touch_scale, GTAV_TOUCH_SCALE_DEFAULT, "GTAV",
                       "On-screen gamepad: size of the controls and their distance from the screen sides");
 REXCVAR_DEFINE_DOUBLE(gtav_touch_inset, GTAV_TOUCH_INSET_DEFAULT, "GTAV",
                       "On-screen gamepad: extra distance of the controls from the left / right edges (screen heights)");
+
+// The situational touch controls (ios_touch/, iOS); the settings menu shows them on phones.
+REXCVAR_DEFINE_DOUBLE(gtav_touch_size, 1.0, "GTAV", "Touch controls: button size (0.7-1.4)");
+REXCVAR_DEFINE_DOUBLE(gtav_touch_opacity, 0.8, "GTAV", "Touch controls: opacity (0.2-1)");
+REXCVAR_DEFINE_BOOL(gtav_touch_camera_stick, false, "GTAV",
+                    "Touch controls: a virtual right stick for the camera instead of swiping the right half");
+REXCVAR_DEFINE_DOUBLE(gtav_touch_look_speed, 3.0, "GTAV", "Touch controls: camera speed (0.2-15)");
+REXCVAR_DEFINE_DOUBLE(gtav_touch_aim_speed, 3.0, "GTAV", "Touch controls: camera speed while aiming (0.2-15)");
+REXCVAR_DEFINE_BOOL(gtav_touch_invert_y, false, "GTAV", "Touch controls: invert the camera's up and down");
+REXCVAR_DEFINE_BOOL(gtav_touch_sprint_button, false, "GTAV",
+                    "Touch controls: a Sprint button (otherwise push the stick to its edge to sprint)");
+REXCVAR_DEFINE_BOOL(gtav_touch_steer_buttons, false, "GTAV", "Touch controls: left/right buttons to steer vehicles");
+REXCVAR_DEFINE_BOOL(gtav_touch_fire_aims, true, "GTAV", "Touch controls: the Fire button also aims");
+REXCVAR_DEFINE_BOOL(gtav_touch_plane_stick, false, "GTAV", "Touch controls: fly planes with a right stick");
+REXCVAR_DEFINE_INT32(gtav_touch_gyro, 0, "GTAV", "Touch controls: gyro aim, 0 off, 1 while aiming, 2 always on foot");
+REXCVAR_DEFINE_DOUBLE(gtav_touch_gyro_speed, 1.0, "GTAV", "Touch controls: gyro aim speed (0.2-3)");
 
 namespace gtav::native::touch {
 namespace {
@@ -130,7 +152,20 @@ int Hit(float x, float y, float w, float h) {
   return kNone;
 }
 
+// The UIKit controls (NativeControlsActive): their last pad state, the swipe camera's queued travel,
+// and the game state they read.
+std::atomic<bool> g_native{false};
+std::mutex g_native_mutex;
+PGPadState g_native_pad{};
+float g_wheel[2] = {};
+bool g_wheel_active = false;
+GameState g_state;
+constexpr float kSwipeScale = 1024.0f;
+std::atomic<int32_t> g_swipe_x{0}, g_swipe_y{0};
+std::atomic<bool> g_native_camera{false};
+
 bool OnEvent(void*, SDL_Event* e) {
+  if (g_native.load()) return true;
   if (e->type != SDL_EVENT_FINGER_DOWN && e->type != SDL_EVENT_FINGER_MOTION && e->type != SDL_EVENT_FINGER_UP &&
       e->type != SDL_EVENT_FINGER_CANCELED)
     return true;
@@ -184,7 +219,73 @@ int64_t NowMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// Swipe camera, as the iOS port: a swipe is an impulse, not a held stick. Its speed (points a second)
+// becomes a right-stick deflection that starts past the game's dead zone. The game may read the pad
+// more than once a frame, so a deflection is held until ~8 ms have passed.
+float SwipeAxis(float delta, float elapsed) {
+  const float velocity = std::fabs(delta) / std::clamp(elapsed, 1.0f / 240.0f, 1.0f / 15.0f);
+  const float normalized = std::min(1.0f, velocity / 1100.0f);
+  if (normalized <= 0.025f) return 0.0f;
+  return std::copysign(0.245f + 0.755f * std::pow(normalized, 0.85f), delta);
+}
+
+void FillNative(X_INPUT_GAMEPAD* pad) {
+  PGPadState s;
+  float wheel[2];
+  bool wheel_active;
+  {
+    std::lock_guard lock(g_native_mutex);
+    s = g_native_pad;
+    wheel[0] = g_wheel[0], wheel[1] = g_wheel[1];
+    wheel_active = g_wheel_active;
+  }
+  if (menu::IsOpen()) s = PGPadState{};
+  // Pad bits of the port (the PC game's ioPad) to XInput.
+  static constexpr struct { uint32_t pg; uint16_t x; } kMap[] = {
+      {4, 0x0100},      {8, 0x0200},      {16, 0x8000},  {32, 0x2000},  {64, 0x1000},   {128, 0x4000},
+      {256, 0x0020},    {512, 0x0040},    {1024, 0x0080}, {2048, 0x0010}, {4096, 0x0001}, {8192, 0x0008},
+      {16384, 0x0002},  {32768, 0x0004},
+  };
+  uint16_t buttons = 0;
+  for (const auto& m : kMap)
+    if (s.buttons & m.pg) buttons |= m.x;
+  float lt = s.leftTrigger, rt = s.rightTrigger;
+  if (s.buttons & 1) lt = 1.0f;
+  if (s.buttons & 2) rt = 1.0f;
+  float rx = s.rightX, ry = s.rightY;
+  static int64_t last_us = 0;
+  static float look[2] = {};
+  const int64_t now_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  if (g_native_camera.load()) {
+    look[0] = look[1] = 0.0f;
+  } else if (now_us - last_us >= 8000) {
+    const float elapsed = last_us ? float(now_us - last_us) / 1e6f : 1.0f / 60.0f;
+    last_us = now_us;
+    const float dx = float(g_swipe_x.exchange(0)) / kSwipeScale, dy = float(g_swipe_y.exchange(0)) / kSwipeScale;
+    look[0] = SwipeAxis(dx, elapsed);
+    look[1] = SwipeAxis(dy, elapsed);
+  }
+  // The weapon and character wheels (LB, D-pad down) own the right stick.
+  if (s.buttons & (4 | 16384)) look[0] = look[1] = 0.0f;
+  rx = std::clamp(rx + look[0], -1.0f, 1.0f);
+  ry = std::clamp(ry + look[1], -1.0f, 1.0f);
+  if (REXCVAR_GET(gtav_touch_invert_y)) ry = -ry;
+  if (wheel_active) rx = wheel[0], ry = wheel[1];
+  pad->buttons = buttons;
+  pad->left_trigger = uint8_t(std::lround(std::clamp(lt, 0.0f, 1.0f) * 255.0f));
+  pad->right_trigger = uint8_t(std::lround(std::clamp(rt, 0.0f, 1.0f) * 255.0f));
+  pad->thumb_lx = Axis(s.leftX);
+  pad->thumb_ly = Axis(s.leftY);
+  pad->thumb_rx = Axis(rx);
+  pad->thumb_ry = Axis(ry);
+}
+
 void Fill(X_INPUT_GAMEPAD* pad) {
+  if (g_native.load()) {
+    FillNative(pad);
+    return;
+  }
   float h = g_h.load();
   if (menu::IsOpen()) {
     std::lock_guard lock(g_mutex);
@@ -229,6 +330,13 @@ bool RealPadConnected() {
   return count > 0;
 }
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+extern "C" void gtav_ios_attach_touch();  // ios_setup.mm: the UIKit controls over the game window
+#define GTAV_ATTACH_TOUCH() gtav_ios_attach_touch()
+#else
+#define GTAV_ATTACH_TOUCH() ((void)0)
+#endif
+
 constexpr DeviceId kTouchDevice = static_cast<DeviceId>(0x544F5543);  // "TOUC"
 
 class TouchDriver final : public InputDriver {
@@ -244,12 +352,16 @@ class TouchDriver final : public InputDriver {
     out.push_back(info);
   }
   X_RESULT GetDeviceState(DeviceId id, X_INPUT_STATE* out) override {
+    GTAV_ATTACH_TOUCH();  // (the game polls the pad: its window is up)
     if (id != kTouchDevice || !REXCVAR_GET(gtav_touch_controls)) return X_ERROR_DEVICE_NOT_CONNECTED;
     if (!g_watch_added.exchange(true)) SDL_AddEventWatch(OnEvent, nullptr);
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) REXLOG_INFO("[touch] touch device read by the game");
     if (out) {
       std::memset(out, 0, sizeof(*out));
       out->packet_number = g_packet.load();
       Fill(&out->gamepad);
+      if (g_native.load()) out->packet_number = g_packet.fetch_add(1);
     }
     return X_ERROR_SUCCESS;
   }
@@ -287,8 +399,42 @@ void DebugPress(uint32_t buttons, int ms) {
 
 std::unique_ptr<rex::input::InputDriver> CreateDriver() { return std::make_unique<TouchDriver>(); }
 
+bool NativeControlsActive() { return g_native.load(); }
+
+void SetNativeCamera(bool on) { g_native_camera = on; }
+
+bool TakeCameraSwipe(float* dx, float* dy) {
+  *dx = float(g_swipe_x.exchange(0)) / kSwipeScale;
+  *dy = float(g_swipe_y.exchange(0)) / kSwipeScale;
+  if (REXCVAR_GET(gtav_touch_invert_y)) *dy = -*dy;
+  return *dx != 0.0f || *dy != 0.0f;
+}
+
+bool GameStateWanted() {
+  static const bool log = std::getenv("GTAV_TOUCH_STATE_LOG") != nullptr;
+  return g_native.load() || log;
+}
+
+void PublishGameState(const GameState& state) {
+  static const bool log = std::getenv("GTAV_TOUCH_STATE_LOG") != nullptr;
+  GameState before;
+  {
+    std::lock_guard lock(g_native_mutex);
+    before = g_state;
+    g_state = state;
+  }
+  if (log && (before.context != state.context || before.status != state.status || before.pause_menu != state.pause_menu ||
+              before.hints.specialShown != state.hints.specialShown || before.hints.specialReady != state.hints.specialReady ||
+              before.hints.helpShown != state.hints.helpShown || before.hints.passenger != state.hints.passenger ||
+              before.hints.vehicleModel != state.hints.vehicleModel || before.hints.pedModel != state.hints.pedModel))
+    REXLOG_INFO("[touch] context {} status {:X} pause {} special {}/{}/{} help {} vehicle {:08X} passenger {} ped {:08X} trailer {}",
+                state.context, state.status, state.pause_menu, state.hints.specialShown, state.hints.specialReady,
+                state.hints.specialActive, state.hints.helpShown, state.hints.vehicleModel, state.hints.passenger,
+                state.hints.pedModel, state.hints.trailerAttached);
+}
+
 bool Visible() {
-  if (!REXCVAR_GET(gtav_touch_controls)) return false;
+  if (!REXCVAR_GET(gtav_touch_controls) || g_native.load()) return false;
   // Re-checked twice a second: a pad connected over Bluetooth hides the overlay.
   static std::atomic<uint64_t> next_check{0};
   static std::atomic<bool> pad{false};
@@ -345,3 +491,75 @@ void Draw(ImDrawList* list, float w, float h) {
 }
 
 }  // namespace gtav::native::touch
+
+// The engine calls of the UIKit controls (ios_touch/TouchBridge.h).
+using namespace gtav::native::touch;
+extern "C" {
+void PGUpdateVirtualPad(PGPadState state) {
+  {
+    std::lock_guard lock(g_native_mutex);
+    g_native_pad = state;
+  }
+  if (!g_native.exchange(true)) REXLOG_INFO("[touch] situational touch controls active");
+}
+uint32_t PGCurrentTouchContext(void) {
+  std::lock_guard lock(g_native_mutex);
+  return g_state.context;
+}
+uint32_t PGGameStatus(void) {
+  std::lock_guard lock(g_native_mutex);
+  return g_state.status;
+}
+// The pause menu stops the script thread, so this reads the two flags the game's own check
+// (IS_PAUSE_MENU_ACTIVE, sub_82265E60) tests, as the keyboard layout's poll does (pc_controls.cpp).
+bool VMPauseMenuActive(void) {
+  auto* memory = REX_KERNEL_MEMORY();
+  if (!memory) return false;
+  auto* base = memory->TranslateVirtual<uint8_t*>(0);
+  uint8_t a = 0, b = 0;
+  if (!gtav::native::SafeReadMemory(&a, base + 0x839F64F1, 1) || !gtav::native::SafeReadMemory(&b, base + 0x839F64DB, 1))
+    return false;
+  return a || b;
+}
+PGControlHints PGReadControlHints(uint32_t) {
+  std::lock_guard lock(g_native_mutex);
+  return g_state.hints;
+}
+// Script input polls: not tracked on this game yet, so the mission-specific buttons stay hidden.
+int PGInputPolledWithin(int, double) { return 0; }
+int PGInputReadWithin(int, double) { return 0; }
+void PGQueueCameraSwipe(float x, float y) {
+  if (!std::isfinite(x) || !std::isfinite(y)) return;
+  g_swipe_x.fetch_add(int32_t(std::lround(std::clamp(x, -1000.0f, 1000.0f) * kSwipeScale)));
+  g_swipe_y.fetch_add(int32_t(std::lround(std::clamp(y, -1000.0f, 1000.0f) * kSwipeScale)));
+}
+void PGClearCameraSwipe(void) {
+  g_swipe_x = 0;
+  g_swipe_y = 0;
+}
+void PGSetKey(uint8_t, bool) {}
+void PGMouseInput(int32_t, int32_t, int32_t) {}
+void PGMouseWheel(int32_t) {}
+void PGAsiSetKey(int, bool) {}
+void PGSetRadioWheelDirection(float x, float y, bool active) {
+  std::lock_guard lock(g_native_mutex);
+  g_wheel[0] = x, g_wheel[1] = y;
+  g_wheel_active = active;
+}
+void PGNextAircraftWeapon(void) {}
+void PGSelfRadioNext(void) {}
+void VMLog(const char* line) { REXLOG_INFO("[touch] {}", line); }
+void VMOpenSettings(void) {
+  if (!gtav::native::menu::IsOpen()) gtav::native::menu::OnEscape();
+}
+double VMTouchSetting(const char* name, double fallback) {
+  const std::string v = rex::cvar::GetFlagByName(name);
+  if (v.empty()) return fallback;
+  if (v == "true") return 1.0;
+  if (v == "false") return 0.0;
+  char* end = nullptr;
+  const double d = std::strtod(v.c_str(), &end);
+  return end != v.c_str() ? d : fallback;
+}
+bool VMSettingsOpen(void) { return gtav::native::menu::IsOpen(); }
+}

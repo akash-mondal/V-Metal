@@ -81,6 +81,18 @@ constexpr const char* kSettings[] = {
     "gtav_native_record_workers",
     "gtav_touch_controls",
     "gtav_touch_scale",
+    "gtav_touch_size",
+    "gtav_touch_opacity",
+    "gtav_touch_camera_stick",
+    "gtav_touch_look_speed",
+    "gtav_touch_aim_speed",
+    "gtav_touch_invert_y",
+    "gtav_touch_sprint_button",
+    "gtav_touch_steer_buttons",
+    "gtav_touch_fire_aims",
+    "gtav_touch_plane_stick",
+    "gtav_touch_gyro",
+    "gtav_touch_gyro_speed",
     "gtav_native_render_scale",
     "gtav_rt_shadows",  // (hardware ray tracing: every ray-traced effect; off by default)
     "gtav_rt_light_shadows",
@@ -577,6 +589,46 @@ void Build(uint32_t fps, double frame_ms) {
   };
 
 #if GTAV_MENU_PHONE
+  // Touch controls (the situational layout, ios_touch/): what they show and how the camera feels.
+  auto touch_settings = [&]() {
+    ImGui::TextUnformatted("Touch controls");
+    check("Show touch controls", "gtav_touch_controls",
+          "Hidden anyway while a controller is connected, in cutscenes (tap for Skip) and while this menu is open.");
+    auto slider = [&](const char* label, const char* name, float lo, float hi, const char* format) {
+      float v = float(std::atof(rex::cvar::GetFlagByName(name).c_str()));
+      if (ImGui::SliderFloat(wide(label, 200.0f), &v, lo, hi, format)) {
+        rex::cvar::SetFlagByName(name, std::to_string(v));
+        changed = true;
+      }
+    };
+    {
+      int camera = GetBool("gtav_touch_camera_stick") ? 1 : 0;
+      const char* kCamera[] = {"Swipe the right half", "Virtual stick"};
+      if (ImGui::Combo(wide("Camera", 200.0f), &camera, kCamera, 2)) {
+        SetBool("gtav_touch_camera_stick", camera == 1);
+        changed = true;
+      }
+    }
+    slider("Camera speed", "gtav_touch_look_speed", 0.5f, 10.0f, "%.1f");
+    slider("Camera speed while aiming", "gtav_touch_aim_speed", 0.5f, 10.0f, "%.1f");
+    check("Invert camera up/down", "gtav_touch_invert_y", nullptr);
+    int gyro = std::clamp(std::atoi(rex::cvar::GetFlagByName("gtav_touch_gyro").c_str()), 0, 2);
+    {
+      const char* kGyro[] = {"Off", "While aiming", "Always on foot"};
+      if (ImGui::Combo(wide("Gyro aim (tilt the phone)", 200.0f), &gyro, kGyro, 3)) {
+        rex::cvar::SetFlagByName("gtav_touch_gyro", std::to_string(gyro));
+        changed = true;
+      }
+    }
+    if (gyro) slider("Gyro speed", "gtav_touch_gyro_speed", 0.2f, 3.0f, "%.1f");
+    slider("Button size", "gtav_touch_size", 0.7f, 1.4f, "%.2f");
+    slider("Button opacity", "gtav_touch_opacity", 0.2f, 1.0f, "%.2f");
+    check("Fire button also aims", "gtav_touch_fire_aims", nullptr);
+    check("Sprint button", "gtav_touch_sprint_button", "Off: push the move stick to its edge to sprint.");
+    check("Steering buttons", "gtav_touch_steer_buttons", "Left/right buttons for vehicles instead of the move stick.");
+    check("Fly planes with a right stick", "gtav_touch_plane_stick", nullptr);
+  };
+
   ImGui::Columns(2, "phone", false);
   presets();
   frame_rate();
@@ -585,15 +637,7 @@ void Build(uint32_t fps, double frame_ms) {
   picture();
   pacing();
   ImGui::NextColumn();
-  check("Touch controls", "gtav_touch_controls", "The on-screen gamepad (hidden while a controller is connected).");
-  {
-    // --gtav_touch_scale: the on-screen gamepad's buttons and sticks. Live.
-    float size = float(std::atof(rex::cvar::GetFlagByName("gtav_touch_scale").c_str()));
-    if (ImGui::SliderFloat(wide("Touch button size", 200.0f), &size, 0.7f, 1.4f, "%.2f")) {
-      rex::cvar::SetFlagByName("gtav_touch_scale", std::to_string(size));
-      changed = true;
-    }
-  }
+  touch_settings();
   language();
   bug_report();
   ImGui::Columns(1);

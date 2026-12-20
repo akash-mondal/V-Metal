@@ -362,6 +362,27 @@ if(GTAV_IOS)
                                src/native/adreno_shader_fix.cpp)
     set_source_files_properties(src/ios_setup.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(gtav PRIVATE "-framework UIKit" "-framework UniformTypeIdentifiers")
+    # Situational touch controls (src/ios_touch/, Swift, from the GTA V iOS port): one object from
+    # swiftc, linked against the OS's Swift runtime; the icons go next to the executable.
+    file(GLOB GTAV_TOUCH_SWIFT CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/ios_touch/*.swift)
+    set(GTAV_TOUCH_OBJ ${CMAKE_CURRENT_BINARY_DIR}/ios_touch.o)
+    add_custom_command(OUTPUT ${GTAV_TOUCH_OBJ}
+        COMMAND xcrun --sdk iphoneos swiftc -parse-as-library -wmo -O -target arm64-apple-ios17.0
+                -swift-version 5 -module-name VMTouch
+                -import-objc-header ${CMAKE_CURRENT_SOURCE_DIR}/src/ios_touch/TouchBridge.h
+                -c ${GTAV_TOUCH_SWIFT} -o ${GTAV_TOUCH_OBJ}
+        DEPENDS ${GTAV_TOUCH_SWIFT} ${CMAKE_CURRENT_SOURCE_DIR}/src/ios_touch/TouchBridge.h
+        COMMENT "Swift: touch controls" VERBATIM)
+    set_source_files_properties(${GTAV_TOUCH_OBJ} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+    target_sources(gtav PRIVATE ${GTAV_TOUCH_OBJ})
+    execute_process(COMMAND xcrun --sdk iphoneos --show-sdk-path OUTPUT_VARIABLE GTAV_IOS_SDK OUTPUT_STRIP_TRAILING_WHITESPACE)
+    execute_process(COMMAND xcrun --sdk iphoneos --find swiftc OUTPUT_VARIABLE GTAV_SWIFTC OUTPUT_STRIP_TRAILING_WHITESPACE)
+    get_filename_component(GTAV_SWIFT_TOOLCHAIN ${GTAV_SWIFTC} DIRECTORY)
+    target_link_directories(gtav PRIVATE ${GTAV_IOS_SDK}/usr/lib/swift ${GTAV_SWIFT_TOOLCHAIN}/../lib/swift/iphoneos)
+    target_link_libraries(gtav PRIVATE "-framework GameController" "-framework CoreMotion" "-Wl,-rpath,/usr/lib/swift")
+    add_custom_command(TARGET gtav POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/src/ios_touch/icons $<TARGET_FILE_DIR:gtav>
+        VERBATIM)
 endif()
 
 # Bug reports name the build (bug_report.cpp).

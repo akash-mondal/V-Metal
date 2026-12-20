@@ -143,7 +143,9 @@ The same Metal renderer, tuned to stay cool in your hand.
   settings menu.
 - **A crosshair you can see**: the Simple dot at twice its size and the Complex crosshair's lines
   thicker, both pure white and opaque (Bigger crosshair in the menu, on by default on the phone).
-- **On-screen touch controls**, hidden as soon as a controller connects.
+- **Situational touch controls**: the buttons change with what you are doing (on foot, aiming, each
+  kind of vehicle, the phone), the camera follows a swipe on the right half of the screen, and they
+  fade out in cutscenes (tap for Skip) and as soon as a controller connects.
 - **On-phone setup**: the app finds your disc images in its folder (or on a USB drive), copies and
   checks the game files, and starts.
 
@@ -364,6 +366,8 @@ The GPL covers this project's own code. It gives no rights to Rockstar's or Micr
 - **[Snapdragon Game Super Resolution](https://github.com/SnapdragonGameStudios/snapdragon-gsr)**
   (BSD-3-Clause, Qualcomm Innovation Center): the GSR 1 upscaler and the GSR 2 temporal upscaler.
 - **CMAA2** (Apache-2.0, Intel): conservative morphological anti-aliasing.
+- **[gta5-ios-port](https://git.qilk.de/mirror/gta5-ios-port)** (MIT): the situational touch
+  controls and their icons (`gtav/src/ios_touch/`).
 - **Apple MetalFX**, **SDL3** and **FFmpeg**.
 
 ## License and legal
