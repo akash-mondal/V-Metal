@@ -81,7 +81,14 @@ REXCVAR_DECLARE(bool, gtav_native_metalfx_framegen);
 REXCVAR_DECLARE(bool, gtav_native_tv_look);
 REXCVAR_DECLARE(bool, gtav_native_hdr);
 REXCVAR_DECLARE(double, gtav_native_hdr_peak);
-REXCVAR_DEFINE_BOOL(gtav_native_metal_pacing, true, "GTAV",
+// Off on the iPhone (12-20): there the present minimum held a 30 fps limit to 26.7 fps; without it
+// a 70-minute session stayed at 30.0 (5th percentile 29.6) with no judder seen.
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#define GTAV_METAL_PACING_DEFAULT false
+#else
+#define GTAV_METAL_PACING_DEFAULT true
+#endif
+REXCVAR_DEFINE_BOOL(gtav_native_metal_pacing, GTAV_METAL_PACING_DEFAULT, "GTAV",
                     "Metal with --gtav_fps_limit: every frame stays on screen 1/limit s, on the display's refresh "
                     "grid (at 30 fps on a 120 Hz screen: 4 refreshes each, not 3 or 5)");
 REXCVAR_DEFINE_INT32(gtav_native_record_worker_cores, 0, "GTAV",

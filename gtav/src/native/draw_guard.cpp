@@ -248,6 +248,13 @@ uint64_t WriteEpochs(uint32_t physical, uint32_t size) {
   return h;
 }
 
+void NoteWrite(uint32_t physical, uint32_t size) {
+  if (!size) return;
+  g_generation.fetch_add(1, std::memory_order_seq_cst);
+  const uint32_t a = physical >> 12, b = uint32_t((uint64_t(physical) + size - 1) >> 12);
+  for (uint32_t pg = a; pg <= b; pg++) g_epochs[pg & (kEpochCells - 1)].fetch_add(1, std::memory_order_relaxed);
+}
+
 bool Enabled() {
   std::call_once(g_init, Init);
   return g_ready;
@@ -344,6 +351,10 @@ void Release(uint64_t floor) {
       continue;
     }
     go.push_back(p);
+    // The neighbours lost their armed bits too, but the notification below only reports the hot
+    // page's own system page: move their epochs, or a copy checked against them (write_watch_apple.h)
+    // stays "clean" through writes that no longer fault (12-20: 161 misses on a freeway drive).
+    for (uint32_t q = a; q <= b; q++) g_epochs[q & (kEpochCells - 1)].fetch_add(1, std::memory_order_relaxed);
   }
   g_hot_armed.swap(later);
   auto* mem = REX_KERNEL_MEMORY();

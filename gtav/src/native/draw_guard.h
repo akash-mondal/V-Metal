@@ -31,6 +31,10 @@ uint64_t WriteEpochs(uint32_t physical, uint32_t size);
 // WriteEpochs (false below the tracked range).
 bool Protected(uint32_t physical, uint32_t size);
 
+// The host wrote [physical, physical + size) where no fault reports it (the raw physical view):
+// its pages' write epochs move, so a copy checked against them is hashed again.
+void NoteWrite(uint32_t physical, uint32_t size);
+
 // Game thread, at each draw: [physical, physical + size) is read by a draw of `frame` (the frame
 // being built). Its pages are write-protected from the frame's swap on (BeginFrame).
 void Use(uint32_t physical, uint32_t size, uint64_t frame);

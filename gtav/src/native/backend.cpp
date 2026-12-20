@@ -113,6 +113,9 @@ REXCVAR_DEFINE_INT32(gtav_native_texture_sample_frames, GTAV_TEXTURE_SAMPLE_FRAM
 REXCVAR_DEFINE_BOOL(gtav_native_torn_log, false, "GTAV",
                     "Diagnostic: log the guest range of each torn buffer ValidateBuffer keeps and of each "
                     "resolve written back to guest memory (to match the two up)");
+REXCVAR_DEFINE_BOOL(gtav_native_target_rows_by_pitch, true, "GTAV",
+                    "Render targets narrower than 1280 start at their 16:9 height instead of 720 lines (less "
+                    "memory; a taller draw grows them)");
 REXCVAR_DEFINE_BOOL(gtav_native_exact_cache, false, "GTAV",
                     "Check cached vertex/index buffers and textures with a full content hash every frame "
                     "(no sampled-hash shortcut for large ones)");
@@ -187,11 +190,9 @@ REXCVAR_DEFINE_BOOL(gtav_native_colorless, true, "GTAV",
 // the Xenos alpha-to-mask, so the GPU had to treat every pipeline as one that may discard: on
 // Apple's tile GPUs that costs the early depth test and hidden surface removal for all of the
 // G-buffer's opaque geometry. Off: both bits always set (the old behaviour, for A/B).
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-#define GTAV_SPEC_OUTPUTS_DEFAULT false  // (the phone's precompiled shaders predate spirv-0.6.0-2)
-#else
+// The iPhone too (12-20): its metallib pack carries the spec constant (the same 1713 keys as the
+// Mac translates), so the old "phone shaders predate spirv-0.6.0-2" exception no longer holds.
 #define GTAV_SPEC_OUTPUTS_DEFAULT true
-#endif
 REXCVAR_DEFINE_BOOL(gtav_native_spec_outputs, GTAV_SPEC_OUTPUTS_DEFAULT, "GTAV",
                     "Pipelines compile the alpha-to-mask discard and the output scale only when the draw uses "
                     "them (live; new pipelines)");
@@ -2374,7 +2375,7 @@ struct Backend::Impl {
     } report{t0, t1, &prehash_items_logged};
     prehash_items_logged = prehash_now.size();
     int threads = REXCVAR_GET(gtav_native_hash_threads);
-    prehash_on = threads > 0 && !write_watch::Enabled() && !REXCVAR_GET(gtav_native_exact_cache);
+    prehash_on = threads > 0 && !REXCVAR_GET(gtav_native_exact_cache);  // (still for what the watch cannot see)
     if (!prehash_on) return;
     if (!hash_pool) hash_pool = std::make_unique<HashPool>(std::min(threads, 8));
     ScopedMs timer{prehash_ms};
@@ -4917,8 +4918,22 @@ struct Backend::Impl {
   // Texture memory budget (--gtav_native_texture_budget_mb): the descriptor-based eviction below only
   // runs when the heap is nearly full, and the open world reached ~23,000 cached textures (several
   // GB) before that: on a unified-memory Mac with 8 GB the whole system swapped.
+  // Each pass releases the oldest kEvictBatch idle entries at most (a full sort of ~24,000 textures
+  // was a 7-12 ms frame on the iPhone, 12-20); a capped pass brings the next one forward.
+  static constexpr size_t kEvictBatch = 1024;
+  bool evict_backlog = false;
+  template <typename T>
+  static void OldestFirst(std::vector<T>& idle, bool& capped) {
+    if (idle.size() > kEvictBatch) {
+      std::nth_element(idle.begin(), idle.begin() + kEvictBatch, idle.end());
+      idle.resize(kEvictBatch);
+      capped = true;
+    }
+    std::sort(idle.begin(), idle.end());
+  }
   void EvictTexturesOverBudget() {
-    if (frame % 60) return;
+    if (frame % (evict_backlog ? 15 : 60)) return;
+    evict_backlog = false;
     struct Timed {
       std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
       ~Timed() {
@@ -4974,7 +4989,7 @@ struct Backend::Impl {
       for (auto& [key, b] : buffers)
         if (!b.buffer || frame - b.checked_frame >= min_idle)
           idle_buffers.emplace_back(b.buffer ? b.checked_frame.load() : 0, key);
-      std::sort(idle_buffers.begin(), idle_buffers.end());
+      OldestFirst(idle_buffers, evict_backlog);
       uint64_t freed = 0;
       size_t released = 0;
       for (auto& [used, key] : idle_buffers) {
@@ -5018,7 +5033,7 @@ struct Backend::Impl {
     std::vector<std::pair<uint64_t, uint64_t>> idle;  // used_frame, key
     for (const auto& [key, t] : textures)
       if (frame - t.used_frame >= min_idle && (t.texture || t.failed)) idle.emplace_back(t.used_frame, key);
-    std::sort(idle.begin(), idle.end());
+    OldestFirst(idle, evict_backlog);
     uint64_t released = 0, freed_bytes = 0;
     for (const auto& [used, key] : idle) {
       if (total - freed_bytes <= budget * 4 / 5) break;
@@ -5625,7 +5640,12 @@ struct Backend::Impl {
     // The guest never states a surface height. GTA V renders its 720p targets with predicated
     // tiling (EDRAM holds only a tile of them), but D3D-level draws arrive once for the whole
     // surface, so targets are full size: at least 720 lines, never limited by EDRAM.
-    height = std::min(std::max({height, t.height, 720u}), kMaxTargetRows);
+    // Narrower surfaces (bloom and luminance chains, 80x45 and up) get the 16:9 share of that
+    // instead of 720 lines (12-20: up to 16x the memory they needed); taller draws still grow them.
+    const uint32_t min_rows = (pitch >= 1280 || !REXCVAR_GET(gtav_native_target_rows_by_pitch))
+                                  ? 720u
+                                  : std::max(16u, (pitch * 9 + 15) / 16);
+    height = std::min(std::max({height, t.height, min_rows}), kMaxTargetRows);
     // Grown targets keep their contents: GTA binds a taller color target with the scene's depth
     // (e.g. the fog pass), and recreating the depth empty let distant fog meshes cover everything.
     std::unique_ptr<RenderTexture> old_texture;
@@ -8328,7 +8348,7 @@ struct Backend::Impl {
       rc.prehash_misses += prehash_on;
     }
     content = pre ? pre->raw : Hash(guest, guest_size);
-    if (prehash_on && guest_size <= kSmallBuffer && !torn.copy) rc.prehash_next.push_back({key, guest, guest_size, {}});
+    if (prehash_on && guest_size <= kSmallBuffer && !torn.copy && !b.watch.epoch) rc.prehash_next.push_back({key, guest, guest_size, {}});
     // A buffer unchanged for a while whose bytes changed after the draw was issued: the game is
     // rewriting that memory in place (streaming reloading into it) while this frame records. Its
     // torn bytes drew huge stretched triangles for one frame, in the shadow map too (12-03, the
@@ -10816,8 +10836,14 @@ void Backend::FrameComplete(uint32_t slot) {
   }
   p.upload.Reset();
   auto& pending = p.pending_free_descriptors;
+  // A slot keeps its Metal texture retained until it is written again: point recycled slots at the
+  // null texture so an evicted texture's memory goes now, not whenever the slot is reused (12-20).
   for (uint32_t d : pending)
-    if (d >= kFirstTextureDescriptor) impl_->free_descriptors.push_back(d);
+    if (d >= kFirstTextureDescriptor) {
+      impl_->texture_set->setTexture(d, impl_->null_textures[0].get(), RenderTextureLayout::SHADER_READ,
+                                     impl_->null_views[0].get());
+      impl_->free_descriptors.push_back(d);
+    }
   pending.clear();
   // Views and framebuffers reference their textures: release them first.
   p.dead_framebuffers.clear();
