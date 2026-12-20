@@ -224,6 +224,11 @@ Everything is in the in-game settings menu (F1, or Esc / RB+Back on a controller
 | `gtav_rt_shadows` | off | Experimental ray tracing (master switch) |
 | `gtav_native_ambient_bars` | on | iPhone: blurred side bars instead of black |
 | `gtav_big_reticle` | iPhone on | Bigger, whiter weapon crosshair |
+| `gtav_touch_controls` | iPhone on | Situational touch controls (hidden anyway with a controller) |
+| `gtav_touch_camera_stick` | off | Camera on a virtual stick instead of a swipe on the right half |
+| `gtav_touch_look_speed` / `gtav_touch_aim_speed` | 3 / 3 | Swipe camera speed, and its speed while aiming |
+| `gtav_touch_size` / `gtav_touch_opacity` | 1.0 / 0.8 | Touch button size and opacity |
+| `gtav_touch_gyro` | off | Gyro aim: 1 while aiming, 2 always |
 
 <p align="center"><img src="docs/art/headers/build-it.png" alt="Build it" width="640"></p>
 
@@ -304,7 +309,7 @@ and the scripts in `tools/ios/` and `tools/metal/`.
 
 **Repository layout**
 - `gtav/`: the game project: hooks and fixes (`src/`), the native renderer (`src/native/`), the
-  iPhone setup screen, and the freestanding headers the game library is built with (`fs/`).
+  iPhone setup screen, the iPhone touch controls (`src/ios_touch/`, Swift), and the freestanding headers the game library is built with (`fs/`).
 - `loader/`: the macOS launcher and installer, including Build for iPhone.
 - `tools/`: the game library build (`game_dll/`), iPhone (`ios/`), Metal shader libraries
   (`metal/`), shader rewrites (`shaders/`), renderer analysis tools (`native/`), packaging and the
