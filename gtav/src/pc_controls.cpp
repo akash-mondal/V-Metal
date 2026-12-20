@@ -239,11 +239,16 @@ void FixTvAudio(PPCContext& ctx, uint8_t* base) {
     }
     stage = 1;
   }
-  static int waited = 0;
+  static int waited = 0, closed = 0;
   if (Load32(base, kBinkSoundsOpen) != 0) {
+    closed = 0;
     if (++waited == 600) REXLOG_WARN("[controls] tv audio: video sound still open, waiting");
     return;
   }
+  // The main thread finishes closing the intro after its sound count drops: re-initialising video
+  // sound in that window crashed a phone (a null call on the main thread 37 ms after the close).
+  // Wait until the sound has stayed closed for ~1 s of checks.
+  if (++closed < 33) return;
   CallGuest(ctx, base, kBinkSoundInit);
   stage = 2;
   const bool ok = Load32(base, kBinkSoundSystem) == kMixerSoundSystem;
