@@ -5427,6 +5427,7 @@ struct Backend::Impl {
     depth_copy_pipeline = device->createGraphicsPipeline(dc);
     {
       std::string dir = REXCVAR_GET(gtav_native_spirv_dir);
+      PurgeStaleShaders(dir.empty() ? DefaultSpirvDir() : dir);
       pipeline_warmer.Start(device, layout.get(), rect_gs ? rectlist_gs.get() : nullptr,
                             ExeDir() / "shader_cache" / "pipelines.bin", dir.empty() ? DefaultSpirvDir() : dir,
                             &pipeline_compiler.outstanding);

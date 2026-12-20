@@ -246,6 +246,30 @@ void Enqueue(const std::string& name) {
 
 }  // namespace
 
+void PurgeStaleShaders(const std::string& spirv_dir) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+  (void)spirv_dir;  // no shader tools on the phone: its SPIR-V comes from the installer
+#else
+  if (!REXCVAR_GET(gtav_native_compile) || !fs::exists(XenosRecompPath()) || !fs::exists(ShaderCommonPath())) return;
+  // vfetchIndirect applies the declaration's swizzle (12-20; distant light coronas were blue):
+  // the vertex shaders that use it (marked <name>.indirect) are translated again.
+  static std::mutex once;  // the intake thread and the renderer's start both call this
+  std::lock_guard lock(once);
+  const fs::path dir(spirv_dir), stamp = dir / "stale_purged_vfetch_swizzle";
+  std::error_code ec;
+  if (!fs::is_directory(dir, ec) || fs::exists(stamp, ec)) return;
+  uint32_t removed = 0;
+  for (const auto& entry : fs::directory_iterator(dir, ec)) {
+    if (entry.path().extension() != ".indirect") continue;
+    fs::path spv = entry.path();
+    spv.replace_extension(".spv");
+    if (fs::remove(spv, ec)) removed++;
+  }
+  std::ofstream(stamp) << "1\n";
+  if (removed) REXLOG_INFO("[native] {} vertex shaders with computed-index fetches will be translated again", removed);
+#endif
+}
+
 uint64_t CompileGeneration() { return g_generation.load(std::memory_order_acquire); }
 
 uint32_t PendingShaders() { return g_pending.load(std::memory_order_relaxed); }
@@ -302,6 +326,7 @@ bool ShaderOnDisk(const std::string& name) {
 }
 
 static void IntakeWorker() {
+  PurgeStaleShaders(SpirvDirPath().string());  // before the first "is it on disk?" below
   for (;;) {
     Intake item;
     {

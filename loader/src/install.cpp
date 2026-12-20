@@ -1089,6 +1089,17 @@ class Installer {
     std::error_code ec;
     fs::create_directories(spirv, ec);
     fs::create_directories(work, ec);
+    // Vertex shaders with computed-index fetches (<name>.indirect) translated before vfetchIndirect
+    // applied the declaration's swizzle (12-20; distant light coronas were blue) are made again.
+    if (!fs::exists(spirv / L"stale_purged_vfetch_swizzle", ec)) {
+      for (const auto& entry : fs::directory_iterator(spirv, ec)) {
+        if (entry.path().extension() != L".indirect") continue;
+        fs::path spv = entry.path();
+        spv.replace_extension(L".spv");
+        fs::remove(spv, ec);
+      }
+      std::ofstream(spirv / L"stale_purged_vfetch_swizzle") << "1\n";
+    }
     // Device-address float2 loads are split into scalars (UboConstants maps scalar loads only).
     std::string common = ReadText(tools / L"shader_common.h");
     static const std::regex f2(R"(vk::RawBufferLoad<float2>\((g_PushConstants\.SharedConstants \+ )(\d+)\))");

@@ -12,6 +12,11 @@ namespace gtav::native {
 void OnShaderCreated(const uint8_t* container, size_t size, uint64_t hash, bool pixel);
 
 // Bumped whenever a new SPIR-V file landed: cached misses should be looked up again.
+// Once per SPIR-V dir (desktop, with the shader tools): deletes SPIR-V translated by an older
+// shader_common.h whose fixes it lacks, so that the compiler makes it again on first use. Before
+// anything loads from the dir.
+void PurgeStaleShaders(const std::string& spirv_dir);
+
 uint64_t CompileGeneration();
 
 // The background compiler found or wrote <name>.spv (no disk access).

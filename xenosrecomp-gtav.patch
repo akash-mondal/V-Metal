@@ -225,7 +225,7 @@ index 1c74034..b713362 100644
  }
  
  float4 tfetchR11G11B10(uint4 value)
-@@ -180,6 +299,116 @@ float4 tfetchTexcoord(uint swappedTexcoords, float4 value, uint semanticIndex)
+@@ -180,6 +299,130 @@ float4 tfetchTexcoord(uint swappedTexcoords, float4 value, uint semanticIndex)
      return (swappedTexcoords & (1ull << semanticIndex)) != 0 ? value.yxwz : value;
  }
  
@@ -235,7 +235,9 @@ index 1c74034..b713362 100644
 +// vertex buffer directly. Per input location the host provides a 32-byte record at
 +// SharedConstants + 768 + location * 32: the stream's raw guest data address (with the fetch
 +// constant's endian mode in the low two bits), the stride and the element offset in dwords, and
-+// the element's D3DDECLTYPE (Xenos format in bits 0-5, signed 0x100, integer 0x200).
++// the element's D3DDECLTYPE (Xenos format in bits 0-5, signed 0x100, integer 0x200, and the
++// component swizzle D3D applies at bind time in bits 10-21: 3 bits per component, 0-3 a fetched
++// component, 4 zero, 5 one; D3DCOLOR's is zyxw).
 +uint vfetchSwap(uint w, uint endian)
 +{
 +    if (endian == 1 || endian == 2)
@@ -255,6 +257,18 @@ index 1c74034..b713362 100644
 +    if (noZero)
 +        return (float(s) * 2.0 + 1.0) / float((1u << width) - 1);
 +    return max(float(s) / float((1u << (width - 1)) - 1), -1.0);
++}
++
++float vfetchDeclComponent(float4 r, uint select, uint i)
++{
++    return select < 4 ? r[select] : select == 4 ? 0.0 : select == 5 ? 1.0 : r[i];
++}
++
++float4 vfetchDeclSwizzle(float4 r, uint type)
++{
++    uint s = type >> 10;
++    return float4(vfetchDeclComponent(r, s & 7, 0), vfetchDeclComponent(r, (s >> 3) & 7, 1),
++                  vfetchDeclComponent(r, (s >> 6) & 7, 2), vfetchDeclComponent(r, (s >> 9) & 7, 3));
 +}
 +
 +float4 vfetchIndirect(uint location, float index, bool rounded)
@@ -331,10 +345,10 @@ index 1c74034..b713362 100644
 +        if (count > 1) r.y = asfloat(vfetchSwap(vk::RawBufferLoad<uint>(address + 4), endian));
 +        if (count > 2) r.z = asfloat(vfetchSwap(vk::RawBufferLoad<uint>(address + 8), endian));
 +        if (count > 3) r.w = asfloat(vfetchSwap(vk::RawBufferLoad<uint>(address + 12), endian));
-+        return r;  // exp_adjust does not apply to float formats
++        return vfetchDeclSwizzle(r, type);  // exp_adjust does not apply to float formats
 +    }
 +    }
-+    return r;
++    return vfetchDeclSwizzle(r, type);
 +}
 +
 +#endif
