@@ -279,13 +279,16 @@ void RoadTo(const Game& g, Bot& bot, const Vec& to, float speed, uint32_t now, c
           node.z = AsFloat(rd(g.base, out)), there = there && std::fabs(node.z - at.z) < 7.0f;
         }
         if (there) {
-          const float turn = HeadingOf(to - node) / 57.29578f;
+          // With a trailer behind it along the road, the way that leads there rather: it does not turn on the spot.
+          float heading = HeadingOf(to - node);
+          if (trailer) heading = std::fabs(std::remainder(AsFloat(rd(g.base, out + 12)) - heading, 360.0f)) < 90.0f ? AsFloat(rd(g.base, out + 12)) : AsFloat(rd(g.base, out + 12)) + 180.0f;
+          const float turn = heading / 57.29578f;
           const Vec way{-std::sin(turn), std::cos(turn), 0};
           g.Call(kSetEntityCoords, {bot.vehicle, F(node.x), F(node.y), F(node.z + 0.5f), 1, 0, 0, 1});
-          g.Call(kSetEntityHeading, {bot.vehicle, F(HeadingOf(to - node))});
+          g.Call(kSetEntityHeading, {bot.vehicle, F(heading)});
           if (trailer && (!TrailerOf(g, bot.vehicle) || Distance(g.Coords(trailer), node) > 14.0f)) {
             g.Call(kSetEntityCoords, {trailer, F(node.x - way.x * kHitched), F(node.y - way.y * kHitched), F(node.z + 0.8f), 1, 0, 0, 1});
-            g.Call(kSetEntityHeading, {trailer, F(HeadingOf(to - node))});
+            g.Call(kSetEntityHeading, {trailer, F(heading)});
             HitchUp(g, bot.vehicle, trailer, 20.0f);
           }
           REXLOG_WARN("[online] {} HELPED back on the road, {:.0f} m{}", bot.name, Distance(node, at), trailer ? ", with the trailer" : "");

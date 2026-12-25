@@ -28,6 +28,11 @@ struct Along {  // with a mate, to help
 std::array<Assault, kMaxPlayers> g_assaults;
 std::array<Along, kMaxPlayers> g_along;
 std::array<uint32_t, 60> g_living;  // of the job's people, for CountGuards
+std::array<uint32_t, 60> g_wanted_by;  // the teams, by bits, that were after them while they lived
+struct Tally {
+  uint32_t rule = kNone, dead = 0, short_since = 0;
+};
+std::array<Tally, 4> g_tallies;  // of those each team is after
 
 struct Foe {
   uint32_t ped = 0;
@@ -157,19 +162,29 @@ bool Gathers(const Mission& m, uint32_t player, Assault& a, uint32_t now) {
 
 // The board at the end names for everybody how many of the game's own people they have killed. The consoles of the
 // others would count that themselves.
-void CountGuards(const Mission& m) {
-  constexpr uint32_t kGetPedSourceOfDeath = 0x82D0DAC8, kPeopleKilled = 67;
+// And where a rule asks for so many of them, the script counts what a player has done: whoever else of those it wants
+// is dead belongs to that as well.
+void CountGuards(const Mission& m, uint32_t now) {
+  constexpr uint32_t kGetPedSourceOfDeath = 0x82D0DAC8, kPeopleKilled = 67, kTeamScore = 11957, kRuleScore = 11962, kPointsEach = 1628, kPointsWanted = 1646;
   const Game& g = m.g;
   const Lists& people = kLists[size_t(Class::kPerson)];
+  for (int t = 0; t < 4; t++)
+    if (const uint32_t rule = t < m.Teams() ? m.Rule(t) : kNone; g_tallies[size_t(t)].rule != rule) g_tallies[size_t(t)] = {rule};
   for (uint32_t i = 0; i < std::min(60u, m.Get(people.count)); i++) {
     const uint32_t ped = m.Thing(m.Get(people.net + i));
     uint32_t& living = g_living[i];
     if (!ped || living != ped) {
-      living = ped && !g.Dead(ped) ? ped : 0;
+      living = ped && !g.Dead(ped) ? ped : 0, g_wanted_by[i] = 0;
       continue;
     }
-    if (!g.Dead(ped)) continue;
+    if (!g.Dead(ped)) {
+      g_wanted_by[i] = 0;
+      for (int t = 0; t < m.Teams(); t++)
+        if (m.Rule(t) < Mission::kRules && m.Get(people.rule + 5 * i + uint32_t(t)) == m.Rule(t) && m.Get(people.kind + 5 * i + uint32_t(t)) == kDestroy) g_wanted_by[i] |= 1u << t;
+      continue;
+    }
     living = 0;
+    for (size_t t = 0; t < g_tallies.size(); t++) g_tallies[t].dead += g_wanted_by[i] >> t & 1;
     const uint32_t by = g.Call(kGetPedSourceOfDeath, {ped});
     for (uint32_t p = 1; by && p <= g_match.bots.size(); p++) {
       Bot& bot = g_match.bots[p - 1];
@@ -177,6 +192,18 @@ void CountGuards(const Mission& m) {
       bot.kills++, m.Add(p, kPeopleKilled, 1);
       REXLOG_INFO("[online] {} has killed person {}, their {}.", bot.name, i, bot.kills);
       break;
+    }
+  }
+  for (int t = 0; t < m.Teams(); t++) {
+    Tally& tally = g_tallies[size_t(t)];
+    if (tally.rule >= Mission::kRules || !tally.dead || !g.Global(m.TeamAt(t) + kPointsWanted + tally.rule)) continue;
+    const uint32_t has = m.Get(kRuleScore + uint32_t(t)), owed = tally.dead * Mission::Points(g.Global(m.TeamAt(t) + kPointsEach + tally.rule));
+    if (has >= owed) tally.short_since = 0;
+    else if (!tally.short_since) tally.short_since = std::max(now, 1u);
+    else if (now - tally.short_since > 2500) {  // the word of the player's own may still be on its way
+      REXLOG_INFO("[online] team {} has taken out {} of those it is after, {} of {} points were counted", t, tally.dead, has, owed);
+      m.Set(kRuleScore + uint32_t(t), owed), m.Set(kTeamScore + uint32_t(t), m.Get(kTeamScore + uint32_t(t)) + owed - has);
+      tally.short_since = 0;
     }
   }
 }
@@ -419,6 +446,6 @@ bool GoesAlong(const Mission& m, uint32_t player, uint32_t now) {
 }
 
 void ForgetAssaults(uint32_t player) { g_assaults[player] = {}, g_along[player] = {}; }
-void ForgetAssaults() { g_assaults = {}, g_along = {}, g_living = {}; }
+void ForgetAssaults() { g_assaults = {}, g_along = {}, g_living = {}, g_wanted_by = {}, g_tallies = {}; }
 
 }  // namespace gtav::online::bots

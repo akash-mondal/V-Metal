@@ -188,6 +188,7 @@ uint32_t SeatToTake(const Mission& m, uint32_t vehicle, int team, uint32_t playe
 namespace {
 
 struct Wheel {
+  uint32_t pulled = 0, pulled_at = 0, yard_since = 0;  // the trailer behind it, and when last; since when it is before the place it belongs
   uint32_t vehicle = 0;
   uint32_t who = 0;    // the team mate who drives, or is on the way to that seat
   bool duty = false;   // somebody has to do with it now
@@ -240,16 +241,27 @@ uint32_t LoadFor(const Mission& m, uint32_t truck, int team) {
     if (!trailer || !Trailer(g.Call(kGetEntityModel, {trailer}))) continue;
     if (TrailerOf(g, truck) == trailer) return v;
     const Vec at = g.Coords(trailer);
-    uint32_t nearest = 0;
+    uint32_t nearest = 0, yours = 0;
     float least = 400.0f;
-    bool pulled = false;
+    bool pulled = false, stays = false;
+    // Of several trucks the one it was given to keeps it: on its way round to the front another one is nearer.
+    struct Given {
+      uint32_t trailer = 0, truck = 0;
+    };
+    static std::array<Given, 32> s_given;
+    Given& given = s_given[v % s_given.size()];
+    if (given.trailer != trailer) given = {trailer};
     for (uint32_t u = 0; u < VehicleCount(m); u++) {
       const uint32_t other = m.Vehicle(u);
       if (!other || !Tows(g.Call(kGetEntityModel, {other})) || !g.Call(kIsVehicleDriveable, {other, 0})) continue;
       pulled |= TrailerOf(g, other) == trailer;
-      if (const float away = Distance(g.Coords(other), at); away < least) least = away, nearest = other;
+      const float away = Distance(g.Coords(other), at);
+      if (away < 400.0f) stays |= other == given.truck, yours = SitsIn(g, 0, other) ? other : yours;
+      if (away < least) least = away, nearest = other;
     }
-    if (!pulled && nearest == truck) return v;
+    if (yours) given.truck = yours;
+    else if (!stays) given.truck = nearest;
+    if (!pulled && given.truck == truck) return v;
   }
   return kNone;
 }
@@ -999,6 +1011,26 @@ bool HookUp(const Mission& m, uint32_t player, Wheel& w, uint32_t cargobob, uint
 
 // ---- a trailer ----------------------------------------------------------------------------------
 
+// Both in line and coupled: a trailer that is taken on crosswise tears off again at once and breaks the truck.
+bool Couple(const Game& g, uint32_t truck, uint32_t trailer, const Vec& at, float heading) {
+  const float turn = heading / 57.29578f;
+  const Vec way{-std::sin(turn), std::cos(turn), 0};
+  g.Call(kSetEntityCoords, {truck, F(at.x), F(at.y), F(at.z + 0.6f), 1, 0, 0, 1});
+  g.Call(kSetEntityHeading, {truck, F(heading)});
+  g.Call(kSetEntityCoords, {trailer, F(at.x - way.x * kHitched), F(at.y - way.y * kHitched), F(at.z + 0.8f), 1, 0, 0, 1});
+  g.Call(kSetEntityHeading, {trailer, F(heading)});
+  return HitchUp(g, truck, trailer, 20.0f);
+}
+// Is there room for a truck, and behind it for a trailer?
+bool RoomFor(const Game& g, uint32_t truck, const Vec& at, float heading, float behind) {
+  const float turn = heading / 57.29578f;
+  const Vec way{-std::sin(turn), std::cos(turn), 0}, over = at + Vec{0, 0, 1.6f}, side = Vec{way.y, -way.x, 0} * 1.3f;
+  return LineFree(g, over - way * behind + side, over + way * 5.0f + side, truck) && LineFree(g, over - way * behind - side, over + way * 5.0f - side, truck);
+}
+float Askew(const Game& g, uint32_t truck, uint32_t trailer) {
+  return std::fabs(std::remainder(AsFloat(g.Call(kGetEntityHeading, {truck})) - AsFloat(g.Call(kGetEntityHeading, {trailer})), 360.0f));
+}
+
 // A trailer that has to be brought, when a truck is there for it: in front of it, back, and on.
 bool Hitch(const Mission& m, uint32_t player, Wheel& w, uint32_t trailer, uint32_t now) {
   const Game& g = m.g;
@@ -1019,10 +1051,21 @@ bool Hitch(const Mission& m, uint32_t player, Wheel& w, uint32_t trailer, uint32
     if (hangs(4.0f)) return true;
   }
   if (Distance2D(at, before) < 60.0f && !w.hook_since) w.hook_since = now;
-  // No room before it to do that, against a wall or after a crash: it is put on from where they stand.
-  if (tried > 45000 && Distance2D(at, on) < 16.0f && Halt(g, bot, now)) {
-    if (hangs(20.0f)) {
-      REXLOG_WARN("[online] {} HELPED to get the trailer behind the truck", bot.name);
+  // No room before it to do that, against a wall or after a crash, or wedged in on the way round to it: before it at once,
+  // or, where a truck does not fit, both on the next road.
+  if ((tried > 30000 && Distance2D(at, on) < 16.0f) || (tried > 50000 && (tried > 80000 || Unseen(g, bot.ped)))) {
+    Vec to = on;
+    float way = heading * 57.29578f;
+    if (g.Call(kGetGroundZ, {F(on.x), F(on.y), F(on.z + 3.0f), g.Scratch()})) to.z = AsFloat(rd(g.base, g.Scratch()));
+    if (!RoomFor(g, w.vehicle, to, way, 3.0f)) {
+      const uint32_t out = g.Scratch();
+      if (g.Call(kGetClosestVehicleNodeWithHeading, {F(on.x), F(on.y), F(on.z), out, out + 12, 1, F(3.0f), 0})) {
+        to = {AsFloat(rd(g.base, out)), AsFloat(rd(g.base, out + 4)), AsFloat(rd(g.base, out + 8))}, way = AsFloat(rd(g.base, out + 12));
+      }
+    }
+    if (Couple(g, w.vehicle, trailer, to, way)) {
+      REXLOG_WARN("[online] {} HELPED to get the trailer behind the truck, {:.0f} m from it, {:.0f} degrees off, {} s", bot.name, Distance2D(at, on), off, tried / 1000);
+      w.hook_since = 0, w.said_at = 0, bot.doing = Doing::kNothing, bot.detour = 0;
       return true;
     }
   }
@@ -1069,6 +1112,27 @@ int Speaker(const Mission& m, uint32_t player, uint32_t vehicle, int team) {
 }
 
 // To the place a team has to bring it to; says so when it is there, at a job's last rule, too.
+// A truck with its trailer does not get round every corner of a yard: onto the place, the way there is most room.
+bool IntoYard(const Game& g, const Bot& bot, uint32_t truck, const Vec& place) {
+  const uint32_t trailer = TrailerOf(g, truck);
+  Vec at = place;
+  if (g.Call(kGetGroundZ, {F(at.x), F(at.y), F(at.z + 3.0f), g.Scratch()})) at.z = AsFloat(rd(g.base, g.Scratch()));
+  const float was = AsFloat(g.Call(kGetEntityHeading, {truck}));
+  for (int i = 0; i < 12; i++) {
+    const float heading = was + 30.0f * float(i % 2 ? (i + 1) / 2 : -i / 2);
+    if (!RoomFor(g, truck, at, heading, trailer ? 15.0f : 5.0f)) continue;
+    if (trailer) {
+      Couple(g, truck, trailer, at, heading);
+    } else {
+      g.Call(kSetEntityCoords, {truck, F(at.x), F(at.y), F(at.z + 0.6f), 1, 0, 0, 1});
+      g.Call(kSetEntityHeading, {truck, F(heading)});
+    }
+    REXLOG_WARN("[online] {} HELPED the last metres into the yard", bot.name);
+    return true;
+  }
+  return false;
+}
+
 void Bring(const Mission& m, uint32_t player, uint32_t v, int team, Wheel& w, uint32_t now) {
   const Game& g = m.g;
   Bot& bot = g_match.bots[player - 1];
@@ -1091,6 +1155,9 @@ void Bring(const Mission& m, uint32_t player, uint32_t v, int team, Wheel& w, ui
     if (left > drop.radius * 0.92f) return;
   } else if (left > std::clamp(drop.radius * 0.8f, 2.0f, 40.0f)) {
     const bool boat = g.Call(kIsThisModelABoat, {bot.vehicle_model}) != 0;
+    if (left > 75.0f) w.yard_since = 0;
+    else if (!w.yard_since) w.yard_since = std::max(now, 1u);
+    else if (now - w.yard_since > 25000 && Tows(bot.vehicle_model) && (now - w.yard_since > 60000 || Unseen(g, bot.ped)) && IntoYard(g, bot, w.vehicle, drop.at)) return;
     if (left < 12.0f && !boat) Creep(g, bot, drop.at, now);
     else Steer(m, player, drop.at, now);
     return;
@@ -1170,7 +1237,13 @@ void AtTheWheel(const Mission& m, uint32_t player, uint32_t v, Wheel& w, uint32_
   // Something behind the truck, or something to put there.
   uint32_t load = v;
   if (Tows(bot.vehicle_model)) {
-    const uint32_t trailer = TrailerOf(g, vehicle);
+    uint32_t trailer = TrailerOf(g, vehicle);
+    // It comes off when a driver of the game's turns in a yard: on again before they are apart.
+    if (trailer) w.pulled = trailer, w.pulled_at = now;
+    else if (w.pulled && now - w.pulled_at < 3000 && g.Exists(w.pulled) && Distance(g.Coords(w.pulled), g.Coords(vehicle)) < 16.0f && Askew(g, vehicle, w.pulled) < 50.0f && HitchUp(g, vehicle, w.pulled, 20.0f)) {
+      trailer = w.pulled, w.pulled_at = now;
+      REXLOG_WARN("[online] {} HELPED: the trailer came off and is on again", bot.name);
+    }
     if (const uint32_t behind = JobVehicle(m, trailer); trailer && behind != kNone) {
       load = behind;
       if (m.VehicleKind(behind, team) == kGet && now - w.told_at > 6000 && Done(m, player, kVehicleTaken, behind, now)) w.told_at = now;

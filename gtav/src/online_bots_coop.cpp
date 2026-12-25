@@ -482,6 +482,7 @@ struct Part {
   bool said = false, skipped = false, paid = false;  // stands by, for what; went on without having done it; has the points
   bool works = false;                                // had something to do that the one who does it gets points for
   uint32_t teller = 0, score = 0, more_time = 0;     // who told the host last; the points at the beginning; how often it got more time
+  uint32_t timed_rule = kNone, rule_time = 0;        // the same for a single step
   std::array<uint32_t, 6> wanted{};                  // the vehicles to be brought or taken
   bool wrecked = false;                              // one of those is a wreck
 };
@@ -1134,6 +1135,19 @@ void MoreTime(const Mission& m, uint32_t now) {
       REXLOG_WARN("[online] HELPED: the player's team at rule {} gets {} s more for the job, the {}. time", m.Rule(int(own)), std::min(limit, kCushion) / 1000, part.more_time);
     }
   }
+  // So does the clock of a single step, on which one of the crew may be the one who drives: twice for each step.
+  if (const uint32_t rule = m.Rule(int(own)), b = m.TeamAt(int(own)); m.Heist() && rule < Mission::kRules && !m.TeamDone(int(own)) && !m.Flag(20 + own) && (m.g.Global(b + kFailsLate) >> rule & 1)) {
+    constexpr uint32_t kCushion = 90000;
+    Part& part = g_parts[own];
+    if (part.timed_rule != rule) part.timed_rule = rule, part.rule_time = 0;
+    const uint32_t clock = kRuleClock + 2 * own, limit = ClockMs(m.g.Global(b + kRuleLimit + rule));
+    const int32_t gone = limit && m.Get(clock + 1) ? int32_t(now - m.Get(clock)) : 0;
+    if (gone > 0 && uint32_t(gone) + kShort >= limit && part.rule_time < 2) {
+      part.rule_time++;
+      m.Set(clock, now - limit + std::min(limit, kCushion));
+      REXLOG_WARN("[online] HELPED: the player's team gets {} s more for step {}, the {}. time", std::min(limit, kCushion) / 1000, rule, part.rule_time);
+    }
+  }
   for (int t = 0; t < m.Teams(); t++) {
     if (t == int(own) || m.TeamDone(t) || m.Flag(20 + t) || m.Rule(t) >= Mission::kRules) continue;
     Part& part = g_parts[size_t(t)];
@@ -1420,6 +1434,7 @@ void SparesCars(const Mission& m, uint32_t now) {
     const bool waits = driver && PlayerBehind(g, driver) > 0 && AsFloat(g.Call(kGetEntitySpeed, {handle})) < 2.5f && (!Flies(g, handle) || AsFloat(g.Call(kGetHeightAboveGround, {handle})) < 4.0f);
     bool wanted = false;
     for (int team = 0; (empty || waits) && team < 4; team++) wanted |= AfterIt(m, v, team);
+    wanted |= empty && MustLast(m, handle);  // nor before its turn comes: the tanker in the middle of the fight for the farm
     // With a bot at the wheel it lies there just as well, a bus with the whole crew in it: from inside nobody gets it up.
     const bool lies = !g.Call(kIsEntityUpright, {handle, F(50.0f)}) && ((wanted && empty) || (driver && PlayerBehind(g, driver) > 0 && !Flies(g, handle) && AsFloat(g.Call(kGetEntitySpeed, {handle})) < 1.5f));
     if (!lies) s_fell_at[v] = 0;
@@ -1605,7 +1620,7 @@ void CoopTick(const Mission& m, uint32_t now) {
   LookAtLeader(g);
   if (g_you.moving) g_you.moved_at = now;
   if (!g_you.stays_since || g_you.dead || Distance(g_you.at, g_you.stays_at) > 8.0f) g_you.stays_at = g_you.at, g_you.stays_since = std::max(now, 1u);
-  if ((g_match.frame & 7) == 0) Listen(g, now), MakeFoes(m), CountGuards(m), ListErrands(m), ShareWings(m, now), ShareWheels(m, now), HackByPhone(m, now), OpenByPhone(m, now);
+  if ((g_match.frame & 7) == 0) Listen(g, now), MakeFoes(m), CountGuards(m, now), ListErrands(m), ShareWings(m, now), ShareWheels(m, now), HackByPhone(m, now), OpenByPhone(m, now);
   if ((g_match.frame & 7) == 5) PutMasks(m, now), OpenDoors(m, now);
   for (uint32_t p = 1; p <= g_match.bots.size(); p++) g_match.with_player[p] = !OnErrand(p);
   if (Testing() && (g_match.frame & 7) == 1) {  // who is noticed by whom

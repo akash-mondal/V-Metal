@@ -176,7 +176,7 @@ bool ShieldsPlayer(const Mission& m, uint32_t player, uint32_t now);  // while t
 bool SeesToGuards(const Mission& m, uint32_t player, uint32_t now);  // before they take what is there; true while they are at it
 bool AtGuards(uint32_t player);  // on their way to guards, or along with a mate to a place
 void MakeFoes(const Mission& m);                                      // of everybody who fights with the crew
-void CountGuards(const Mission& m);                                   // whom they have killed
+void CountGuards(const Mission& m, uint32_t now);                     // whom they have killed
 void ForgetAssaults();
 void ForgetAssaults(uint32_t player);
 bool FightNear(uint32_t player, uint32_t now);  // online_bots_coop.cpp
