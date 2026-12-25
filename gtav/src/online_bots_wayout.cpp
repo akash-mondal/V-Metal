@@ -484,6 +484,7 @@ struct Leaves {
   uint32_t since = 0, rests_until = 0;
   int failed = 0;
   std::vector<size_t> not_there;  // spots they found no way to
+  Vec was;
 };
 std::array<Leaves, kMaxPlayers> g_leaves;
 
@@ -568,6 +569,8 @@ bool LeavesWater(const Game& g, uint32_t player, const Vec* to, uint32_t now) {
     return false;
   };
   const Vec at = g.Coords(bot.ped);
+  if (l.on && Distance(at, l.was) > 30.0f) return ends(0);  // somewhere else by now, after a death or a film
+  l.was = at;
   float surface = at.z + 0.2f;
   if (g.Call(kGetWaterHeight, {F(at.x), F(at.y), F(std::max(at.z, 0.0f) + 20.0f), g.Scratch()})) surface = std::max(surface, AsFloat(rd(g.base, g.Scratch())));
   if (!l.on) {
@@ -587,7 +590,7 @@ bool LeavesWater(const Game& g, uint32_t player, const Vec* to, uint32_t now) {
     }
     if (s.none_at && now - s.none_at < 60000) return false;
     if (s.none_at) Dismiss(g), s = {}, s.on = true, s.from = at, s.goal = *to;
-    l.on = true, l.spot = SIZE_MAX, l.since = now, l.rests_until = 0, l.failed = 0, l.not_there.clear();
+    l.on = true, l.was = at, l.spot = SIZE_MAX, l.since = now, l.rests_until = 0, l.failed = 0, l.not_there.clear();
   }
   s.used_at = now;
   if (!swims && g.Call(kGetVehiclePedIsIn, {bot.ped, 0})) return ends(5000);

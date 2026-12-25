@@ -161,6 +161,77 @@ bool Gathers(const Mission& m, uint32_t player, Assault& a, uint32_t now) {
 
 }  // namespace
 
+// Whom the crew has once had with them, and still has to bring, does not run off from the shooting around them.
+void KeepTogether(const Mission& m, uint32_t now) {
+  constexpr uint32_t kIsPedFleeing = 0x82D0D8D0, kPeople = 60;
+  constexpr uint32_t kLikes = 2;
+  static std::array<uint32_t, kPeople> came{}, called_at{};
+  const Game& g = m.g;
+  for (uint32_t i = 0; i < kPeople; i++) {
+    const uint32_t ped = m.Thing(m.Get(13923 + i));
+    if (!ped || g.Dead(ped)) { came[i] = 0; continue; }
+    for (uint32_t p = 0; p <= g_match.bots.size() && came[i] != ped; p++)
+      if (Leads(m, p, i)) came[i] = ped;
+    // After a scene it is somebody new who stands there for them: a friend is one all the same.
+    if (!WantedAlive(m, i) || !g.Call(kIsPedFleeing, {ped}) || g.Call(kGetVehiclePedIsIn, {ped, 0}) || g.Call(kRelationshipBetweenPeds, {ped, PedOf(g, 0)}) > (came[i] == ped ? kNeutral : kLikes)) continue;
+    g.Call(kClearPedTasks, {ped});
+    g.Call(kSetPedFleeAttributes, {ped, 0, 0});
+    g.Call(kSetBlockingOfNonTemporaryEvents, {ped, 1});
+    if (now - called_at[i] > 10000) REXLOG_INFO("[online] person {} runs from the shooting at {:.0f} {:.0f} and is called back", i, g.Coords(ped).x, g.Coords(ped).y);
+    called_at[i] = std::max(now, 1u);
+  }
+}
+
+// A player looks who stands behind the one he shoots at; the crew and the guards do not. Whom the crew has to bring
+// alive takes a good third of what hits them, as the cars do, no shot is deadly by itself, and none of the crew's harms them.
+void LastsUnderFire(const Mission& m, uint32_t now) {
+  constexpr uint32_t kDamagedByEntity = 0x82C9AB38, kClearLastDamage = 0x82C9BC40, kPeople = 60;
+  struct Person {
+    uint32_t ped = 0, told = 0;
+    int health = 0;
+  };
+  static std::array<Person, kPeople> all{};
+  static uint32_t looked_at = 0;
+  const Game& g = m.g;
+  if (now - looked_at > 500) {
+    looked_at = now;
+    for (uint32_t i = 0; i < kPeople; i++) {
+      const uint32_t ped = WantedAlive(m, i) ? m.Thing(m.Get(13923 + i)) : 0;
+      Person& a = all[i];
+      if (ped && a.ped == ped) continue;
+      a = {};
+      if (!ped || g.Dead(ped) || g.Call(kRelationshipBetweenPeds, {ped, PedOf(g, 0)}) > kNeutral) continue;
+      a = {ped, 0, int(g.Call(kGetEntityHealth, {ped}))};
+      g.Call(kSetPedSuffersCriticalHits, {ped, 0});
+    }
+  }
+  for (uint32_t i = 0; i < kPeople; i++) {
+    Person& a = all[i];
+    const uint32_t ped = a.ped;
+    if (!ped) continue;
+    if (!g.Exists(ped) || g.Dead(ped)) {
+      if (Testing()) REXLOG_INFO("[online] person {}, who had to live, is dead or gone, had {}", i, a.health);
+      a = {};
+      continue;
+    }
+    int health = int(g.Call(kGetEntityHealth, {ped}));
+    if (health < a.health && health > 0) {
+      uint32_t by = 0;
+      for (uint32_t p = 1; p <= g_match.bots.size() && !by; p++)
+        if (const Bot& bot = g_match.bots[p - 1]; bot.ped && g.Call(kDamagedByEntity, {ped, bot.ped, 1})) by = p;
+      const int was = health;
+      health = by ? a.health : std::max(health, a.health - std::max(1, (a.health - health) * 2 / 5));
+      g.Call(kSetEntityHealth, {ped, uint32_t(health)});
+      g.Call(kClearLastDamage, {ped});
+      if (Testing() && now - a.told > 500) {
+        a.told = now;
+        REXLOG_INFO("[online] person {} is hit, {} to {}, by {}: {} left", i, a.health, was, by ? g_match.bots[by - 1].name : "others", health);
+      }
+    }
+    a.health = health;
+  }
+}
+
 // The board at the end names for everybody how many of the game's own people they have killed. The consoles of the
 // others would count that themselves.
 // And where a rule asks for so many of them, the script counts what a player has done: whoever else of those it wants
@@ -228,9 +299,11 @@ void MakeFoes(const Mission& m) {
 
 // A long way from the player the bullets of two of the game's people mostly go through each other. Whoever stands in
 // plain sight of a guard for some seconds and has not hurt them by then is given what a fair shot would have done.
-void HitsFromAfar(const Game& g, uint32_t player, const Foe& foe, uint32_t now) {
-  constexpr uint32_t kApplyDamageToPed = 0x82D0DFC8, kPatience = 6000, kBetween = 1800, kWound = 45;
-  constexpr float kFar = 90.0f, kReach = 32.0f;
+void HitsFromAfar(const Game& g, uint32_t player, const Foe& foe, uint32_t now, bool hurries = false) {
+  constexpr uint32_t kApplyDamageToPed = 0x82D0DFC8, kWound = 45;
+  constexpr float kFar = 90.0f;
+  const uint32_t kPatience = hurries ? 2000 : 6000, kBetween = hurries ? 800 : 1800;
+  const float kReach = hurries ? 45.0f : 32.0f;
   struct Aim {
     uint32_t ped = 0, since = 0, seen = 0, hit_at = 0;
     int health = 0;
@@ -250,6 +323,120 @@ void HitsFromAfar(const Game& g, uint32_t player, const Foe& foe, uint32_t now) 
   g.Call(kApplyDamageToPed, {foe.ped, kWound, 1});
   aim.said = true, aim.hit_at = now;
   aim.health = std::max(0, health - int(kWound));
+}
+
+// ---- the alarm -----------------------------------------------------------------------------------
+
+// "Without alerting them": the job marks everybody who has noticed the crew, and calls the alarm off once all of those are
+// down. So nobody stands by, or drives on, while one of them lives.
+struct Pursuit {
+  uint32_t ped = 0, asked_at = 0, unseen_since = 0, began = 0, stands_since = 0;
+  float gap = 0;  // the nearest they have come to him, and when
+  uint32_t nearer_at = 0;
+};
+std::array<Pursuit, kMaxPlayers> g_witnesses;
+
+bool Minds(const Mission& m, int team, uint32_t i) {
+  constexpr uint32_t kPeople = 1592429 + 34757 + 1, kEach = 268, kBits = 179, kUntilRule = 186;
+  const Game& g = m.g;
+  const uint32_t file = kPeople + kEach * i, bits = g.Global(file + kBits), rule = m.Rule(team);
+  const int32_t of = int32_t(g.Global(file + kUntilRule + uint32_t(team)));
+  if (of < 0 || (bits >> 29 & 1) || !(g.Global(file + kBits + 1) >> 9 & 1)) return false;
+  const bool from = bits >> (5 + 2 * team) & 1, until = bits >> (4 + 2 * team) & 1;
+  return from ? int32_t(rule) >= of : until ? int32_t(rule) <= of : int32_t(rule) == of;
+}
+
+bool HasNoticed(const Mission& m, int team, uint32_t i) {
+  constexpr uint32_t kMarked = 10204 + 1916, kInAWord = 31;
+  return (m.Get(kMarked + i / kInAWord) >> (i % kInAWord) & 1) && Minds(m, team, i);
+}
+
+bool AlarmRuns(const Mission& m, int team) {
+  constexpr uint32_t kTimer = 10204 + 2186;
+  return !m.TeamDone(team) && m.Get(kTimer + 2 * uint32_t(team) + 1);
+}
+
+bool AfterWitness(uint32_t player) { return g_witnesses[player].ped != 0; }
+
+bool StopsAlarm(const Mission& m, uint32_t player, uint32_t now) {
+  constexpr float kInReach = 110.0f, kWalks = 320.0f;
+  const Game& g = m.g;
+  Bot& bot = g_match.bots[player - 1];
+  Pursuit& hunt = g_witnesses[player];
+  const int team = g_match.side[player];
+  const auto over = [&] {
+    if (hunt.ped) bot.prey = 0, bot.doing = Doing::kNothing, Storm(g, bot, 0);
+    hunt = {};
+    return false;
+  };
+  if (!AlarmRuns(m, team) || AtWork(player)) return over();
+  const uint32_t in = g.Call(kGetVehiclePedIsIn, {bot.ped, 0});
+  if (in && Flies(g, in)) return over();
+  // The driver drives on, and the others shoot out of the windows: that is quick, and all of them stay together. On foot
+  // only from where the car had to be, or when it has stood for long.
+  const bool rolls = in && AsFloat(g.Call(kGetEntitySpeed, {in})) > 2.5f;
+  if (in && AtTheControls(g, bot, in)) {
+    bool drives = rolls || OnErrand(player);
+    for (uint32_t p = 0; p <= g_match.bots.size() && !drives; p++)
+      if (const uint32_t ped = PedOf(g, p); p != player && ped && !g.Dead(ped) && g.Call(kIsPedInVehicle, {ped, in, 0})) drives = true;
+    if (drives) return hunt = {}, false;
+  }
+  const Vec here = g.Coords(bot.ped);
+  const Lists& people = kLists[size_t(Class::kPerson)];
+  uint32_t best = 0, which = 0;
+  float least = kWalks;
+  for (uint32_t i = 0; i < std::min(60u, m.Get(people.count)); i++) {
+    if (!HasNoticed(m, team, i)) continue;
+    const uint32_t ped = m.Thing(m.Get(people.net + i));
+    if (!ped || g.Dead(ped)) continue;
+    float away = Distance(g.Coords(ped), here);
+    for (uint32_t p = 1; p <= g_match.bots.size(); p++)  // one each, as long as there are enough of them
+      if (p != player && g_witnesses[p].ped == ped && Distance(g.Coords(g_match.bots[p - 1].ped), g.Coords(ped)) < away) away += 45.0f;
+    if (ped == hunt.ped) away -= now - hunt.began < 9000 ? 80.0f : 15.0f;  // not to and fro between two
+    if (away < least) least = away, best = ped, which = i;
+  }
+  if (!best) return over();
+  if (hunt.ped != best) {
+    const Vec there = g.Coords(best);
+    REXLOG_INFO("[online] {} goes after person {}, who has noticed them, {:.0f} m away at {:.0f} {:.0f} {:.0f}{}", bot.name, which, Distance(there, here), there.x, there.y, there.z, in ? ", from the car" : "");
+    hunt = {best, 0, 0, now, hunt.stands_since}, bot.prey = 0, bot.doing = Doing::kNothing;
+  }
+  Provoke(g, bot, best);
+  const Foe foe{best, 0, Distance(g.Coords(best), here)};
+  const bool sees = foe.to_bot < kInReach && g.Call(kHasEntityClearLosToEntity, {bot.ped, best, 17});
+  if (sees) hunt.unseen_since = 0;
+  else if (!hunt.unseen_since) hunt.unseen_since = std::max(now, 1u);
+  if (in) {
+    if (rolls || !hunt.stands_since) hunt.stands_since = std::max(now, 1u);
+    if (!AtTheControls(g, bot, in)) {
+      const int driver = PlayerBehind(g, g.Call(kGetPedInVehicleSeat, {in, kNone}));
+      const bool on_the_way = driver > 0 ? OnErrand(uint32_t(driver)) : driver == 0;
+      if (rolls || !hunt.unseen_since || now - hunt.unseen_since < 1500 || now - hunt.stands_since < (on_the_way ? 9000u : 1500u)) return GunnerAct(m, player, in, now);
+    }
+    if (!hunt.asked_at || now - hunt.asked_at > 4000) {
+      g.Call(kTaskLeaveVehicle, {bot.ped, in, 256});
+      hunt.asked_at = std::max(now, 1u), bot.doing = Doing::kStopping, bot.tasked_at = now;
+    }
+    return true;
+  }
+  if (sees) HitsFromAfar(g, player, foe, now, true);
+  // He runs as fast as they do, and nobody would ever get him: after some steps he turns round on them.
+  static uint32_t s_turned = 0, s_turned_at = 0;
+  if (!hunt.nearer_at || foe.to_bot < hunt.gap - 4.0f) hunt.gap = foe.to_bot, hunt.nearer_at = std::max(now, 1u);
+  if (foe.to_bot > 25.0f && now - hunt.nearer_at > 6000 && AsFloat(g.Call(kGetEntitySpeed, {best})) > 2.0f && !g.Call(kGetVehiclePedIsIn, {best, 0}) && (s_turned != best || now - s_turned_at > 12000)) {
+    constexpr uint32_t kFightsArmedPeople = 5, kFleesAlways = 17, kFightsAlways = 46;
+    s_turned = best, s_turned_at = now;
+    g.Call(kClearPedTasks, {best});
+    g.Call(kSetPedFleeAttributes, {best, 0, 0});
+    g.Call(kSetPedCombatAttributes, {best, kFleesAlways, 0});
+    g.Call(kSetPedCombatAttributes, {best, kFightsArmedPeople, 1});
+    g.Call(kSetPedCombatAttributes, {best, kFightsAlways, 1});
+    g.Call(kTaskCombatPed, {best, bot.ped, 0, 16});
+    REXLOG_INFO("[online] person {} runs no farther and turns on {}, {:.0f} m", which, bot.name, foe.to_bot);
+  }
+  if (!bot.storm_until || int32_t(bot.storm_until - now) < 3000) bot.storm_until ? void(bot.storm_until = now + 12000) : Storm(g, bot, now + 12000);
+  Chase(g, player, best, now);
+  return true;
 }
 
 bool OneStepsOnto(const Mission& m, uint32_t player, const Thing& t) {
@@ -414,7 +601,8 @@ bool GoesAlong(const Mission& m, uint32_t player, uint32_t now) {
   const uint32_t before = now - a.at < 90000 ? a.whom : 0;
   a.mate = a.whom = 0;
   if (OnErrand(player)) return false;
-  if (sits && !InOwnCar(g, player)) {
+  const bool helm = sits && AtTheControls(g, bot, sits) && g.Call(kIsThisModelABoat, {g.Call(kGetEntityModel, {sits})});
+  if (sits && !InOwnCar(g, player) && !helm) {
     // Beside the mate they go along with, in that one's car: they stay in it until it is there.
     const uint32_t driver = g.Call(kGetPedInVehicleSeat, {sits, kNone, 0});
     const int who = driver && !g.Dead(driver) ? PlayerBehind(g, driver) : -1;
@@ -458,7 +646,7 @@ bool GoesAlong(const Mission& m, uint32_t player, uint32_t now) {
   return true;
 }
 
-void ForgetAssaults(uint32_t player) { g_assaults[player] = {}, g_along[player] = {}; }
-void ForgetAssaults() { g_assaults = {}, g_along = {}, g_living = {}, g_wanted_by = {}, g_tallies = {}; }
+void ForgetAssaults(uint32_t player) { g_witnesses[player] = {}, g_assaults[player] = {}, g_along[player] = {}; }
+void ForgetAssaults() { g_witnesses = {}, g_assaults = {}, g_along = {}, g_living = {}, g_wanted_by = {}, g_tallies = {}; }
 
 }  // namespace gtav::online::bots

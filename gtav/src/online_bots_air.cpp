@@ -1203,6 +1203,9 @@ uint32_t GunTarget(const Mission& m, uint32_t player, uint32_t vehicle, uint32_t
   };
   for (const Foe& f : g_sky.foes)
     if (f.teams || fight || aloft) add(f.pilot, f.teams ? 0.0f : 40.0f);
+  if (const int team = g_match.side[player]; AlarmRuns(m, team))  // those who have noticed the crew before all others, whether they fight or run
+    for (uint32_t p = 0; p < std::min(60u, m.Get(kLists[1].count)); p++)
+      if (HasNoticed(m, team, p)) add(m.Thing(m.Get(kLists[1].net + p)), -60.0f);
   if (fight || aloft)
     for (const int t : {g_match.side[player], g_match.side[0]})
       for (const Thing& th : g_things[size_t(std::clamp(t, 0, 3))])

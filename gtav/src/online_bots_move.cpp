@@ -541,6 +541,56 @@ void OpensOnFoot(const Game& g, Bot& bot, const Vec& at, uint32_t now) {
   }
 }
 
+// On the deck of a boat that has run aground, or on top of a car, no way the game knows begins either: over the side,
+// where the ground is near and rather towards where they want to go. True while they are at it.
+bool OffTheDeck(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t now) {
+  constexpr uint32_t kIsPedOnVehicle = 0x82D0C5C0, kTaskClimb = 0x82D30118, kTaskJump = 0x82D2FDA0, kStroke = 1700;
+  struct Deck {
+    uint32_t since = 0, seen = 0, stroke_at = 0, strokes = 0;
+    Vec down;
+  };
+  static std::array<Deck, kMaxPlayers> decks;
+  Deck& d = decks[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  if (d.stroke_at && now - d.stroke_at < kStroke) return true;
+  if (Distance(at, to) < 6.0f || !g.Call(kIsPedOnVehicle, {bot.ped})) return false;
+  if (!d.since || now - d.seen > 6000) d = {now};
+  d.seen = now;
+  if (now - d.since < 1500) return false;  // they are only just crossing it
+  if (d.strokes == 0) {
+    float least = 1e9f;
+    for (int i = 0; i < 16; i++) {
+      const Vec way{std::cos(0.3927f * float(i)), std::sin(0.3927f * float(i)), 0};
+      for (const float far : {2.2f, 3.2f, 4.5f, 6.0f}) {
+        const Vec over = at + way * far;
+        if (!LineFree(g, at + Vec{0, 0, 0.3f}, over + Vec{0, 0, 0.3f}, bot.ped, 7, 1)) break;
+        if (!LineFree(g, over + Vec{0, 0, 0.3f}, over + Vec{0, 0, -0.6f}, bot.ped, 7, 2)) continue;  // still above it
+        if (!g.Call(kGetGroundZ, {F(over.x), F(over.y), F(over.z + 0.5f), g.Scratch()})) continue;
+        const float ground = AsFloat(rd(g.base, g.Scratch())), deep = at.z - 1.0f - ground;
+        if (deep > 5.0f) continue;
+        const bool wet = g.Call(kGetWaterHeight, {F(over.x), F(over.y), F(over.z + 5.0f), g.Scratch()}) && AsFloat(rd(g.base, g.Scratch())) > ground + 1.0f;
+        if (const float costs = far + 0.7f * deep + (wet ? 8.0f : 0.0f) + 3.0f * (Distance2D(over, to) - Distance2D(at, to)) / far; costs < least) least = costs, d.down = {over.x, over.y, ground + 1.0f};
+        break;
+      }
+    }
+    if (least > 1e8f) return d.since = now, false;
+  }
+  const Vec way = d.down - at;
+  g.Call(kSetEntityHeading, {bot.ped, F(HeadingOf(way))});
+  if (d.strokes < 3) {
+    if (d.strokes == 0) g.Call(kTaskGoStraightToCoord, {bot.ped, F(at.x + 1.6f * way.x), F(at.y + 1.6f * way.y), F(d.down.z), F(2.0f), kNone, F(40000.0f), F(0.4f)});
+    else g.Call(d.strokes == 1 ? kTaskJump : kTaskClimb, {bot.ped, 1});
+    if (d.strokes == 0) REXLOG_INFO("[online] {} stands on a deck at {:.0f} {:.0f} and gets off it, {:.1f} m down", bot.name, at.x, at.y, at.z - d.down.z);
+  } else {
+    g.Call(kClearPedTasksImmediately, {bot.ped});
+    g.Call(kSetEntityCoords, {bot.ped, F(d.down.x), F(d.down.y), F(d.down.z), 1, 0, 0, 1});
+    REXLOG_WARN("[online] {} HELPED off the deck of a boat, {:.0f} m", bot.name, Distance(at, d.down));
+    d.strokes = 0, d.since = 0;
+  }
+  d.strokes = d.since ? d.strokes + 1 : 0;
+  d.stroke_at = std::max(now, 1u), bot.doing = Doing::kGoing, bot.tasked_at = now;
+  return true;
+}
+
 // Between a crate and a wall, where no way the game knows begins: out to the side that is open. True while they are at that.
 bool Squeezes(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t now) {
   constexpr uint32_t kStands = 6000, kTakes = 2500, kSolid = 1 | 2 | 16;
@@ -669,6 +719,7 @@ void WalkTo(const Game& g, Bot& bot, const Vec& to, uint32_t now) {
       bot.detour = 1, helped.times++;
     }
   }
+  if (OffTheDeck(g, bot, at, to, now)) return;
   if (FeelsWay(g, bot, at, to, now)) return bot.was_at = {1e6f, 1e6f, 0}, void();
   if (Squeezes(g, bot, at, to, now)) return;
   // The whole way first, over roofs and round walls, as long as the game finds one; it does not get

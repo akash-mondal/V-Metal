@@ -554,6 +554,7 @@ bool LineFree(const Game& g, const Vec& from, const Vec& to, uint32_t ignore, ui
 // they drive on by sight instead. Called all the time, before what follows the roads.
 bool BySight(const Game& g, Bot& bot, const Vec& to, float speed, uint32_t now);
 bool LooksForWayOut(const Bot& bot);  // they stand still for it
+bool OffTheDeck(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t now);  // true while they get down from a boat or a car
 bool OnWayOut(const Bot& bot);       // and drive it
 void WedgedAgain(Bot& bot, const Vec& at, uint32_t now);  // on foot, between things the game's own ways do not know of
 bool FeelsWay(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t now);  // round those: true while they are at it

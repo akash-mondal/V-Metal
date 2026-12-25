@@ -148,9 +148,12 @@ bool Sails(const Mission& m, uint32_t player, const Vec& to, uint32_t now);  // 
 bool BoatHunt(const Mission& m, uint32_t player, uint32_t ped, uint32_t now);  // after somebody who gets away over the water, with a boat of the job's
 Vec Landing(const Game& g, const Vec& shore, const Vec& boat);  // where a boat comes nearest to someone on the shore
 std::vector<Vec> ByWater(const Game& g, const Vec& from, const Vec& to);  // legs over the sea, round the land
+std::vector<Vec> OutOfBay(const Game& g, const Vec& from, const Vec& aim);  // the first of them, close to a shore
 bool GetsDownTo(const Mission& m, uint32_t player, uint32_t boat, uint32_t now);  // from a pier into the water beside a boat
 bool DivesThere(const Mission& m, uint32_t player, uint32_t now);  // over an edge and through the water, to a place of the rule
-const Vec* UpFromTheWater(const Mission& m, uint32_t player);  // for a swimmer: the nearest thing they are after, or none
+bool SwimsOver(uint32_t player, uint32_t now);  // on the way to an island no boat is left for
+bool CrossesWater(const Mission& m, uint32_t player, const Vec& to, uint32_t now);  // with water before them: over it by boat, or swimming
+const Vec* UpFromTheWater(const Mission& m, uint32_t player, uint32_t now);  // for a swimmer: the nearest thing they are after, or none
 bool LeavesTunnel(const Mission& m, uint32_t player, uint32_t now);  // a flooded one, when the job has gone on without them
 bool FollowsBySea(const Mission& m, uint32_t player, uint32_t now);  // swims, own jet ski or boat, off a cliff after the player
 void WearMasks(const Mission& m);  // as the player does, once in a while
@@ -175,9 +178,17 @@ bool LandsBy(const Mission& m, uint32_t player, Vec& at);  // beside the player 
 void ForgetJobs();
 
 // Guarded places (online_bots_assault.cpp).
+bool Leads(const Mission& m, uint32_t player, uint32_t person);
+void KeepTogether(const Mission& m, uint32_t now);  // whom they have rescued stays with them when it gets loud
+void LastsUnderFire(const Mission& m, uint32_t now);  // those they have to bring
 bool GoesAlong(const Mission& m, uint32_t player, uint32_t now);  // with a mate who has something to do; true while they do
 bool ShieldsPlayer(const Mission& m, uint32_t player, uint32_t now);  // while the player works with their hands
 bool SeesToGuards(const Mission& m, uint32_t player, uint32_t now);  // before they take what is there; true while they are at it
+bool Minds(const Mission& m, int team, uint32_t i);  // is it over for them when this one of the job's people notices them?
+bool HasNoticed(const Mission& m, int team, uint32_t i);  // and this one has
+bool AlarmRuns(const Mission& m, int team);           // somebody has, and the job counts down
+bool AfterWitness(uint32_t player);                   // on the way to one who has
+bool StopsAlarm(const Mission& m, uint32_t player, uint32_t now);  // true while they are at that
 bool AtGuards(uint32_t player);  // on their way to guards, or along with a mate to a place
 void MakeFoes(const Mission& m);                                      // of everybody who fights with the crew
 void CountGuards(const Mission& m, uint32_t now);                     // whom they have killed

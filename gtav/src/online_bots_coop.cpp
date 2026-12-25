@@ -130,7 +130,7 @@ void Behave(const Mission& m, uint32_t player, uint32_t now) {
   constexpr uint32_t kGetScriptTaskStatus = 0x82D3D380, kEntersVehicle = 0x950B6492, kNoTask = 7;
   const bool aboard = g.Call(kGetVehiclePedIsIn, {bot.ped, 0}) || g.Call(kGetScriptTaskStatus, {bot.ped, kEntersVehicle}) != kNoTask;
   // Nor does a hit take over from the way to something: what they walk on would sleep until the shooting is over.
-  bool after = OnErrand(player) || AtGuards(player) || IsWing(player);
+  bool after = OnErrand(player) || AtGuards(player) || AfterWitness(player) || IsWing(player);
   for (uint32_t v = 0; v < 30 && !after; v++) after = DriverOf(v) == player;
   const bool goes_on = after && (bot.doing == Doing::kGoing || bot.doing == Doing::kElsewhere);
   const bool steady = bot.steady_until && int32_t(bot.steady_until - now) > 0;
@@ -1188,10 +1188,11 @@ void MoreTime(const Mission& m, uint32_t now) {
 // last of them. Four people can count to three together, a player and their bots can't: it waits as long as they are at it,
 // but not for ever. The bots put silencers on for it.
 void KeepsQuiet(const Mission& m, uint32_t now) {
-  constexpr uint32_t kPeople = 1592429 + 34757 + 1, kEach = 268, kBits = 179, kUntilRule = 186, kTimer = 10204 + 2186, kLongest = 45000;
+  constexpr uint32_t kTimer = 10204 + 2186, kLongest = 45000, kWhileAfterThem = 90000, kForEach = 12000, kAtMost = 180000;
   constexpr uint32_t kGiveComponent = 0x82D57B90, kTakesComponent = 0x82D57ED0, kHasComponent = 0x82D57C80, kSelectedWeapon = 0x82D57A40;
   struct Alarm {
-    uint32_t since = 0;
+    uint32_t since = 0, began = 0;
+    int witnesses = 0;
   };
   static std::array<Alarm, 4> s_alarms{};
   static uint32_t s_looked = 0;
@@ -1200,12 +1201,22 @@ void KeepsQuiet(const Mission& m, uint32_t now) {
   for (int t = 0; t < std::min(4, m.Teams()); t++) {
     const uint32_t timer = kTimer + 2 * uint32_t(t);
     uint32_t& since = s_alarms[size_t(t)].since;
-    if (!m.Get(timer + 1) || m.TeamDone(t)) { since = 0; continue; }
+    if (!AlarmRuns(m, t)) { since = 0; continue; }
+    Alarm& alarm = s_alarms[size_t(t)];
     if (!since || now < since) {
-      since = std::max(now, 1u);
+      since = alarm.began = std::max(now, 1u), alarm.witnesses = 0;
       REXLOG_WARN("[online] HELPED: team {} has been noticed at rule {} and gets up to {} s for the rest of them", t, m.Rule(t), kLongest / 1000);
     }
-    if (now - since < kLongest) m.Set(timer, now);
+    // Whenever one of those is down there is a little more time for the others: not all of them see the crew at once.
+    int witnesses = 0;
+    for (uint32_t i = 0; i < std::min(60u, m.Get(kLists[size_t(Class::kPerson)].count)); i++)
+      if (HasNoticed(m, t, i))
+        if (const uint32_t ped = m.Thing(m.Get(kLists[size_t(Class::kPerson)].net + i)); ped && !g.Dead(ped)) witnesses++;
+    if (witnesses < alarm.witnesses) since = std::min(now, since + kForEach * uint32_t(alarm.witnesses - witnesses));
+    alarm.witnesses = witnesses;
+    bool hunts = false;
+    for (uint32_t p = 1; p <= g_match.bots.size(); p++) hunts |= g_match.side[p] == t && AfterWitness(p);
+    if (now - since < (hunts ? kWhileAfterThem : kLongest) && now - alarm.began < kAtMost) m.Set(timer, now);
   }
   if (now - s_looked < 2000) return;
   s_looked = now;
@@ -1214,12 +1225,8 @@ void KeepsQuiet(const Mission& m, uint32_t now) {
     const int team = g_match.side[p];
     const uint32_t ped = g_match.bots[p - 1].ped;
     if (!ped || g.Dead(ped) || m.TeamDone(team) || m.Get(kTimer + 2 * uint32_t(team) + 1)) continue;
-    const auto minds = [&](uint32_t i) {  // is it over when this one notices them, as the job stands now?
-      const uint32_t file = kPeople + kEach * i, bits = g.Global(file + kBits), rule = m.Rule(team);
-      const int32_t of = int32_t(g.Global(file + kUntilRule + uint32_t(team)));
-      if (of < 0 || (bits >> 29 & 1) || !(g.Global(file + kBits + 1) >> 9 & 1)) return false;
-      const bool from = bits >> (5 + 2 * team) & 1, until = bits >> (4 + 2 * team) & 1;
-      if (from ? int32_t(rule) < of : until ? int32_t(rule) > of : int32_t(rule) != of) return false;
+    const auto minds = [&](uint32_t i) {
+      if (!Minds(m, team, i)) return false;
       const uint32_t person = m.Thing(m.Get(kLists[size_t(Class::kPerson)].net + i));
       return person && !g.Dead(person);
     };
@@ -1340,7 +1347,7 @@ void PlacesOf(const Mission& m, uint32_t player, uint32_t now) {
     if (t.what != Class::kPlace) continue;
     const float radius = std::max(2.0f, t.radius);
     if (t.kind == kLeave) {
-      if (alive && Distance(at, t.at) < radius) out = t.which;
+      if (alive && FromTheMiddle(at, t.at) < radius) out = t.which;
       continue;
     }
     wanted |= t.which == yours;
@@ -1500,12 +1507,15 @@ void SparesCars(const Mission& m, uint32_t now) {
     const uint32_t driver = g.Call(kGetPedInVehicleSeat, {handle, uint32_t(-1)});
     // Somebody of the crew beside the empty wheel, at a gun mostly, does not get it out of there either.
     const uint32_t beside = driver ? 0 : g.Call(kGetPedInVehicleSeat, {handle, 0});
-    const bool empty = !driver && (!beside || PlayerBehind(g, beside) >= 0);
+    bool cares = false;  // somebody they are to bring still sits in it, or stands right beside, and the crew is out of it
+    for (uint32_t p = 1; p <= g_match.bots.size() && !cares; p++)
+      if (const uint32_t led = LedBy(g, p); led && (!driver || driver == led)) cares = Distance(g.Coords(led), g.Coords(handle)) < 12.0f;
+    const bool empty = cares || (!driver && (!beside || PlayerBehind(g, beside) >= 0));
     // One of the crew who waits at the wheel for the others can't get out of the way (the boat under the bridge).
     const bool waits = driver && PlayerBehind(g, driver) > 0 && AsFloat(g.Call(kGetEntitySpeed, {handle})) < 2.5f && (!Flies(g, handle) || AsFloat(g.Call(kGetHeightAboveGround, {handle})) < 4.0f);
     bool wanted = false;
     for (int team = 0; (empty || waits) && team < 4; team++) wanted |= AfterIt(m, v, team);
-    wanted |= empty && MustLast(m, handle);  // nor before its turn comes: the tanker in the middle of the fight for the farm
+    wanted |= cares || (empty && MustLast(m, handle));  // nor before its turn comes: the tanker in the middle of the fight for the farm
     // With a bot at the wheel it lies there just as well, a bus with the whole crew in it: from inside nobody gets it up.
     const bool lies = !g.Call(kIsEntityUpright, {handle, F(50.0f)}) && ((wanted && empty) || (driver && PlayerBehind(g, driver) > 0 && !Flies(g, handle) && AsFloat(g.Call(kGetEntitySpeed, {handle})) < 1.5f));
     if (!lies) s_fell_at[v] = 0;
@@ -1532,7 +1542,7 @@ void SparesCars(const Mission& m, uint32_t now) {
     // The same for one of the job's own people at the controls whom it is lost with: the game lets him run into a mast.
     const bool pilots = driver && PlayerBehind(g, driver) < 0 && Flies(g, handle) && MustLive(m, driver, 0);
     wanted |= pilots;
-    const bool held = (wanted && waits) || pilots || (driver && PlayerBehind(g, driver) > 0 && Flies(g, handle) && MustLast(m, handle));
+    const bool held = (wanted && waits) || cares || pilots || (driver && PlayerBehind(g, driver) > 0 && Flies(g, handle) && MustLast(m, handle));
     // Wedged in between a wall and a pile of logs it rubs itself to pieces under a bot in seconds: a player would see that.
     const bool rubs = driver && PlayerBehind(g, driver) > 0 && !Flies(g, handle) && MustLast(m, handle);
     if (wanted == (s_spared[v] == handle) && held == s_held[v] && rubs == s_rubs[v]) continue;
@@ -1699,9 +1709,18 @@ void CoopTick(const Mission& m, uint32_t now) {
   if (Testing() && (g_match.frame & 3) == 2) NoteJumps(g, now);
   if (Testing() && (g_match.frame & 7) == 3) WatchCars(m), WatchPeople(m, now);
   if ((g_match.frame & 1) == 0) LastsOnTheRoad(m);
-  if ((g_match.frame & 7) == 5) SparesCars(m, now), HookWaits(m, now);
+  LastsUnderFire(m, now);  // before the next shot
+  if ((g_match.frame & 7) == 5) SparesCars(m, now), HookWaits(m, now), KeepTogether(m, now);
   LookAtLeader(g);
   if (g_you.moving) g_you.moved_at = now;
+  // In a boat, or swimming, and hands off: the water carries them along, they stay all the same.
+  if (g_you.stays_since && (g_you.afloat || (g_you.ped && g.Call(kIsPedSwimming, {g_you.ped})))) {
+    constexpr uint32_t kControlNormal = 0x82CE40C0, kDisabledControlNormal = 0x82CE4288;
+    bool steers = false;
+    for (const uint32_t control : {30u, 31u, 59u, 60u, 71u, 72u})
+      for (const uint32_t which : {kControlNormal, kDisabledControlNormal}) steers |= std::fabs(AsFloat(g.Call(which, {0, control}))) > 0.25f;
+    if (!steers && Distance(g_you.at, g_you.stays_at) < 60.0f) g_you.stays_at = g_you.at;
+  }
   if (!g_you.stays_since || g_you.dead || Distance(g_you.at, g_you.stays_at) > 8.0f) g_you.stays_at = g_you.at, g_you.stays_since = std::max(now, 1u);
   if ((g_match.frame & 7) == 0) Listen(g, now), MakeFoes(m), CountGuards(m, now), ListErrands(m), ShareWings(m, now), ShareWheels(m, now), HackByPhone(m, now), OpenByPhone(m, now);
   if ((g_match.frame & 7) == 5) PutMasks(m, now), OpenDoors(m, now);
@@ -1853,6 +1872,7 @@ void ActCoop(const Mission& m, uint32_t player, uint32_t now) {
     if (bot.doing != Doing::kStopping) g.Call(kClearPedTasks, {bot.ped}), g.Call(kTaskStandStill, {bot.ped, kNone}), bot.doing = Doing::kStopping, bot.tasked_at = now;
     return;
   }
+  if (StopsAlarm(m, player, now)) return;
   if (SeesToGuards(m, player, now)) return;
   if (BreaksOwnCar(m, player, now)) return;
   if (FliesWing(m, player, now)) return NoticeDone(m, player, g_you.at, now);
@@ -1876,7 +1896,7 @@ void ActCoop(const Mission& m, uint32_t player, uint32_t now) {
   // Over a cliff or through the water after the player: before anything they do together with the player.
   const bool own_work = OnErrand(player) ? !Shared(g_errands[player].thing) : team != g_match.side[0] && MayFinish(m, team) && HasErrands(m, team);
   if (on_foot && LeavesTunnel(m, player, now)) return;
-  if (on_foot && LeavesWater(g, player, UpFromTheWater(m, player), now)) return;
+  if (on_foot && !SwimsOver(player, now) && LeavesWater(g, player, UpFromTheWater(m, player, now), now)) return;
   if (on_foot && !own_work && FollowsBySea(m, player, now)) {
     if (g_errands[player].on && !g_errands[player].carries) DropErrand(m, player);
     return;

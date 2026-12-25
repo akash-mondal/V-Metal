@@ -181,6 +181,10 @@ void KeepWorld(const Game& g, uint32_t now) {
   for (const Bot& bot : g_match.bots) {
     if (!g.Exists(bot.ped) || g.Dead(bot.ped)) continue;
     KeepAround(g, bot.ped);
+    if (const uint32_t led = LedBy(g, uint32_t(&bot - g_match.bots.data()) + 1)) {  // and whom they have with them
+      KeepAround(g, led);
+      if (const uint32_t in = g.Call(kGetVehiclePedIsIn, {led, 0})) KeepAround(g, in);
+    }
     const Vec at = g.Coords(bot.ped);
     if (const uint32_t in = g.Call(kGetVehiclePedIsIn, {bot.ped, 0})) {
       KeepAround(g, in);
@@ -333,14 +337,32 @@ void RoadTo(const Game& g, Bot& bot, const Vec& to, float speed, uint32_t now, c
     return;
   }
   const float away = std::max(Distance2D(at, to), !middle && std::fabs(at.z - to.z) > 8.0f ? 150.0f : 0.0f), arrives = std::min(speed, 5.0f + 0.22f * away);  // and does not end in the wall behind the place
-  if (bot.doing == Doing::kElsewhere && Distance2D(bot.asked, to) < (middle ? 8.0f : 15.0f + 0.12f * away) && now - bot.tasked_at < (middle ? 5000u : 30000u)) {
+  // A long way is driven on the roads everybody takes: the shortest one may be a hikers' path through a canyon. From where
+  // no such road is near they take any, until they come to one.
+  struct Open {
+    uint32_t looked_at = 0;
+    bool road = false, asked = false;
+  };
+  static std::array<Open, kMaxPlayers> opens;
+  Open& open = opens[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  if (now - open.looked_at > 2000) {
+    const uint32_t out = g.Scratch();
+    open.looked_at = now;
+    open.road = !middle && away > 900.0f && bot.detour < 3 && g.Call(kGetClosestVehicleNodeWithHeading, {F(at.x), F(at.y), F(at.z), out, out + 12, 0, F(3.0f), 0});
+    if (open.road) {
+      const Vec node{AsFloat(rd(g.base, out)), AsFloat(rd(g.base, out + 4)), AsFloat(rd(g.base, out + 8))};
+      open.road = Distance2D(node, at) < 20.0f && std::fabs(node.z - at.z) < 5.0f;
+    }
+  }
+  if (bot.doing == Doing::kElsewhere && (open.asked || !open.road) && Distance2D(bot.asked, to) < (middle ? 8.0f : 15.0f + 0.12f * away) && now - bot.tasked_at < (middle ? 5000u : 30000u)) {
     if (away < 4.6f * speed) g.Call(kSetDriveTaskCruiseSpeed, {bot.ped, F(arrives)});
     return;
   }
   g.Call(kSetDriverAbility, {bot.ped, F(1.0f)});
+  constexpr uint32_t kShortCuts = 1u << 18, kSwitchedOff = 1u << 21;
   constexpr uint32_t kStraight = 1u << 24 | 4 | 16;  // the small things that lie about down there slow them to a walk otherwise
-  g.Call(kTaskVehicleDriveToCoord, {bot.ped, bot.vehicle, F(to.x), F(to.y), F(to.z), F(arrives), F(1.0f), 0, middle ? kStraight : kHurry, F(middle ? 3.0f : 5.0f), F(middle ? 6.0f : 25.0f)});
-  bot.asked = bot.leg_end = to, bot.doing = Doing::kElsewhere, bot.tasked_at = now;
+  g.Call(kTaskVehicleDriveToCoord, {bot.ped, bot.vehicle, F(to.x), F(to.y), F(to.z), F(arrives), F(1.0f), 0, middle ? kStraight : open.road ? kHurry & ~(kShortCuts | kSwitchedOff) : kHurry, F(middle ? 3.0f : 5.0f), F(middle ? 6.0f : 25.0f)});
+  bot.asked = bot.leg_end = to, bot.doing = Doing::kElsewhere, bot.tasked_at = now, open.asked = open.road;
 }
 
 namespace {
@@ -596,6 +618,15 @@ bool OutOfWalls(const Game& g, uint32_t player, const Vec& to) {
   return false;
 }
 
+bool NoWayByCar(uint32_t player, uint32_t now) { return g_wheels[player].walks_until && int32_t(g_wheels[player].walks_until - now) > 0; }
+
+const Vec* CarAshore(const Game& g, uint32_t player, uint32_t now) {
+  static Vec at;
+  const Wheels& w = g_wheels[player];
+  if (!w.vehicle || !w.walks_since || now - w.told_at > 8000 || !g.Exists(w.vehicle)) return nullptr;
+  return &(at = g.Coords(w.vehicle));
+}
+
 // On the way to a far place without a car: one from the next road, as anyone would do. True while
 // that is what they are busy with; the way itself is GoTo's.
 bool TakesCar(const Mission& m, uint32_t player, const Vec& to, uint32_t now) {
@@ -641,6 +672,7 @@ bool TakesCar(const Mission& m, uint32_t player, const Vec& to, uint32_t now) {
   if (bot.vehicle && bot.vehicle == w.vehicle) bot.vehicle = 0, bot.doing = Doing::kNothing;
   if (left < 300.0f || (left < 380.0f && w.left_at) || (w.walks_until && left < 700.0f && int32_t(w.walks_until - now) > 0)) return w.with = 0, false;
   if (OutOfWalls(g, player, to)) return true;
+  if (!w.found && OffTheDeck(g, bot, at, to, now)) return true;  // out of the boat they have come with
   // Motorbikes the job has put there: one for each of them.
   const bool has_bike = g.Exists(w.vehicle) && g.Call(kIsThisModelABike, {g.Call(kGetEntityModel, {w.vehicle})}) && g.Call(kIsVehicleDriveable, {w.vehicle, 0}) && Distance(g.Coords(w.vehicle), at) < 60.0f;
   if (const uint32_t bike = has_bike || w.with ? 0 : JobsCar(m, player, at, true)) {
@@ -726,6 +758,19 @@ bool TakesCar(const Mission& m, uint32_t player, const Vec& to, uint32_t now) {
     constexpr uint32_t kIsAnyVehicleNearPoint = 0x82D5F260;
     return g.Call(kIsAnyVehicleNearPoint, {F(at.x), F(at.y), F(at.z), F(6.0f)}) != 0;
   };
+  // Along the road, the way that leads there rather; and is there room for it, not on a rock, nor half in the bank?
+  const auto along = [&](float road, const Vec& from) {
+    const float there = HeadingOf(to - from);
+    return std::fabs(std::remainder(road - there, 360.0f)) < 90.0f ? road : road + 180.0f;
+  };
+  const auto fits = [&](const Vec& at, float turned) {
+    const float turn = turned / 57.29578f;
+    const Vec ahead{-std::sin(turn), std::cos(turn), 0}, aside{ahead.y, -ahead.x, 0}, up{0, 0, 0.9f};
+    const auto ground = [&](const Vec& p) { return g.Call(kGetGroundZ, {F(p.x), F(p.y), F(p.z + 2.0f), g.Scratch()}) ? AsFloat(rd(g.base, g.Scratch())) : at.z; };
+    for (const float side : {-1.0f, 0.0f, 1.0f})
+      if (!LineFree(g, at + aside * side - ahead * 2.6f + up, at + aside * side + ahead * 9.0f + up, 0, 7, 1 | 16)) return false;
+    return std::fabs(ground(at + ahead * 2.0f) - ground(at - ahead * 2.0f)) < 1.6f && std::fabs(ground(at + aside) - ground(at - aside)) < 0.7f;
+  };
   for (const uint32_t closed : {0u, 1u}) {
     if (closed && roads && own_level) break;
     const float reach = closed ? 120.0f : 350.0f;
@@ -736,7 +781,7 @@ bool TakesCar(const Mission& m, uint32_t player, const Vec& to, uint32_t now) {
         const uint32_t out = g.Scratch();
         if (!g.Call(kGetClosestVehicleNodeWithHeading, {F(near.x), F(near.y), F(near.z), out, out + 12, closed, F(3.0f), 0})) continue;
         const Vec node{AsFloat(rd(g.base, out)), AsFloat(rd(g.base, out + 4)), AsFloat(rd(g.base, out + 8))};
-        const float off = Distance(node, at);
+        const float off = Distance(node, at), way = along(AsFloat(rd(g.base, out + 12)), node);
         if (off > reach || std::fabs(node.z - at.z) > (off > 120 ? 40.0f : 25.0f)) continue;
         roads++;
         if (std::any_of(w.bad.begin(), w.bad.end(), [&](const Vec& b) { return (b.x || b.y) && Distance(node, b) < 15.0f; })) continue;
@@ -746,9 +791,10 @@ bool TakesCar(const Mission& m, uint32_t player, const Vec& to, uint32_t now) {
         // Of two, one ahead is worth a few steps more, and one on their own level, not on the bridge above, a good many.
         const float higher = std::fabs(node.z - at.z);
         const bool level = higher <= 4.0f || higher <= 0.15f * off;
-        const float cost = off + (std::fabs(turn) > 1.0f ? 15.0f : 0.0f) + (level ? 0.0f : 60.0f + 4.0f * higher);
+        float cost = off + (std::fabs(turn) > 1.0f ? 15.0f : 0.0f) + (level ? 0.0f : 60.0f + 4.0f * higher);
+        if (cost < least && !fits(node, way)) cost += 45.0f;
         if (cost < least) own_level = level;
-        if (cost < least) least = cost, spot = node, heading = HeadingOf(to - node), taken_closed = closed != 0, looked_at = in_sight;
+        if (cost < least) least = cost, spot = node, heading = way, taken_closed = closed != 0, looked_at = in_sight;
       }
   }
   // In a yard or on a site no road on their own level leads to, or on a railway behind fences: where there is room for one

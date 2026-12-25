@@ -54,12 +54,16 @@ bool WaterAt(const Game& g, const Vec& at, float& surface) {
   return !g.Call(kGetGroundZ, {F(at.x), F(at.y), F(surface + 30.0f), g.Scratch()}) || AsFloat(rd(g.base, g.Scratch())) < surface - 0.8f;
 }
 
+}  // namespace
+
 bool RoadNear(const Game& g, const Vec& near, Vec& out) {
   const uint32_t node = g.Scratch();
   if (!g.Call(kGetClosestVehicleNodeWithHeading, {F(near.x), F(near.y), F(near.z), node, node + 12, 1, F(3.0f), 0})) return false;
   out = {AsFloat(rd(g.base, node)), AsFloat(rd(g.base, node + 4)), AsFloat(rd(g.base, node + 8))};
   return true;
 }
+
+namespace {
 
 void Stand(const Game& g, Bot& bot, uint32_t now) {
   if (bot.doing != Doing::kStopping) g.Call(kClearPedTasks, {bot.ped}), bot.doing = Doing::kStopping, bot.tasked_at = now;
@@ -156,6 +160,9 @@ struct Lead {
   uint32_t which = kNone, person = 0;
   uint32_t boarding_at = 0, apart_at = 0, told_at = 0, tried_at = 0;
   uint32_t losses = 0;
+  Vec stood;               // where they have stood still, and since when
+  uint32_t stood_at = 0;
+  uint32_t sits_since = 0, out_at = 0;  // still in what the one they follow has got out of; last told to get out
   bool taken = false, waits = false, brought = false;
 };
 std::array<Lead, kMaxPlayers> g_leads;
@@ -290,7 +297,33 @@ bool WaitsInside(const Game& g, Bot& bot, Lead& lead, uint32_t vehicle, uint32_t
   return false;
 }
 
+// The bot is out of it and they are still in there: in a boat aground they would sit until it is shot to pieces. The bot
+// stays with them until they are out as well.
+bool ComesOut(const Game& g, Bot& bot, Lead& lead, uint32_t now) {
+  constexpr uint32_t kSetsOut = 16;  // without the door, or whatever is before it
+  const uint32_t sits = SitsIn(g, lead.person);
+  const uint32_t driver = sits ? g.Call(kGetPedInVehicleSeat, {sits, kNone, 0}) : 0;
+  if (!sits || Speed(g, sits) > 3.0f || (driver && PlayerBehind(g, driver) >= 0) || Distance(g.Coords(sits), g.Coords(bot.ped)) > 40.0f) {
+    lead.sits_since = 0;
+    return false;
+  }
+  if (!lead.sits_since) lead.sits_since = std::max(now, 1u);
+  const uint32_t since = now - lead.sits_since;
+  if (since > 1500 && now - lead.out_at > 3500) {
+    lead.out_at = now;
+    if (since > 6000) REXLOG_INFO("[online] {} waits: person {} still sits in {:X} after {} s", bot.name, lead.which, sits, since / 1000);
+    g.Call(kTaskLeaveVehicle, {lead.person, sits, since > 6000 ? kSetsOut : 0});
+  }
+  Stand(g, bot, now);
+  return since < 20000;
+}
+
 }  // namespace
+
+uint32_t LedBy(const Game& g, uint32_t player) {
+  const Lead& lead = g_leads[player];
+  return lead.taken && lead.person && g.Exists(lead.person) && !g.Dead(lead.person) ? lead.person : 0;
+}
 
 // Goes for somebody, takes them along, on foot, by car or into an aircraft, and does not leave them
 // behind. Called all the time; true when they are there and the host has been told.
@@ -336,15 +369,38 @@ bool Escorts(const Mission& m, uint32_t player, uint32_t person_index, uint32_t 
     Told(g, bot, lead, now);
   }
   if (in) {
+    lead.sits_since = 0;
     if (!WaitsInside(g, bot, lead, in, now)) return false;
     if (in == into) return home();
+  } else if (ComesOut(g, bot, lead, now)) {
+    return false;
   } else {
     // Not without them; and back to them when they do not come.
     const float apart = Distance(at, here);
-    if (apart > 18.0f && !lead.waits) lead.waits = true, lead.apart_at = now;
+    if (Distance(at, lead.stood) > 1.5f || !lead.stood_at) lead.stood = at, lead.stood_at = std::max(now, 1u);
+    if (apart > 18.0f && !lead.waits) {
+      lead.waits = true, lead.apart_at = now, lead.stood_at = std::max(now, 1u);
+      if (Testing()) REXLOG_INFO("[online] {} waits for person {}, {:.0f} m behind at {:.0f} {:.0f} {:.0f}", bot.name, person_index, apart, at.x, at.y, at.z);
+    }
     if (apart < 8.0f) lead.waits = false;
     if (lead.waits) {
-      if (now - lead.apart_at > 10000) Reach(m, player, at, 5.0f, now);
+      // They stand somewhere without a way on, on a deck or between rocks, and the group does not notice.
+      const uint32_t stands = now - lead.stood_at;
+      if (stands > 3000 && now - lead.told_at > 4500) {
+        g.Call(kTaskFollowToOffsetOfEntity, {person, bot.ped, F(0), F(-1.5f), F(0), F(3.0f), uint32_t(-1), F(2.0f), 1});
+        lead.told_at = now;
+      }
+      if (stands > 9000) {
+        const float turn = AsFloat(g.Call(kGetEntityHeading, {bot.ped})) / 57.29578f;
+        Vec by = here - Vec{-std::sin(turn), std::cos(turn), 0} * 1.5f;
+        if (!LineFree(g, here, by, bot.ped)) by = here;
+        g.Call(kClearPedTasksImmediately, {person});
+        g.Call(kSetEntityCoords, {person, F(by.x), F(by.y), F(here.z - 0.9f), 1, 0, 0, 1});
+        REXLOG_WARN("[online] person {} HELPED to {}, {:.0f} m, found no way after them", person_index, bot.name, apart);
+        lead.waits = false, lead.stood_at = 0, lead.told_at = 0;
+        return false;
+      }
+      if (now - lead.apart_at > 10000 && stands < 3000) Reach(m, player, at, 5.0f, now);
       else Stand(g, bot, now);
       return false;
     }
@@ -370,6 +426,11 @@ namespace {
 struct Leaving {
   Vec from;
   uint32_t since = 0, stands = 0;
+  Vec to;            // where they go for that, how near they have come to it, and when
+  float least = 0;
+  uint32_t nearer_at = 0;
+  int tries = 0;
+  bool walks = false;  // no car gets out of there
 };
 std::array<Leaving, kMaxPlayers> g_leaving;
 
@@ -387,6 +448,37 @@ bool NextGoal(const Mission& m, int team, Vec& at) {
     return at.x || at.y;
   }
   return false;
+}
+
+// The ways out of a circle, the nearest first: to where somebody of theirs has got already, and to the roads all round it.
+std::vector<Vec> WaysOut(const Mission& m, uint32_t player, const Vec& from, float radius, bool drives) {
+  constexpr int kRound = 16;
+  const Game& g = m.g;
+  const int team = g_match.side[player];
+  const Vec at = g.Coords(g_match.bots[player - 1].ped);
+  Vec next;
+  const bool goes_on = drives && NextGoal(m, team, next) && Distance2D(next, from) > radius;
+  std::vector<std::pair<float, Vec>> all;
+  const auto add = [&](const Vec& to, float less) {
+    if (std::none_of(all.begin(), all.end(), [&](const auto& o) { return Distance2D(o.second, to) < 35.0f; }))
+      all.push_back({Distance2D(to, at) - less + (goes_on ? 0.4f * Distance2D(to, next) : 0.0f), to});
+  };
+  for (uint32_t p = 0; p <= g_match.bots.size(); p++) {
+    const uint32_t mate = PedOf(g, p);
+    if (p == player || !mate || g.Dead(mate) || g_match.side[p] != team) continue;
+    const Vec there = g.Coords(mate);
+    if (const float far = FromTheMiddle(there, from); far > radius + 6.0f && far < radius + 200.0f) add(there, 90.0f);
+  }
+  for (int k = 0; k < kRound; k++) {
+    const float turn = 6.2832f * float(k) / float(kRound);
+    const Vec way{std::cos(turn), std::sin(turn), 0};
+    const Vec edge = from + way * ((radius + 40.0f) / std::max(std::fabs(way.x), std::fabs(way.y)));
+    if (Vec road; RoadNear(g, {edge.x, edge.y, at.z}, road) && FromTheMiddle(road, from) > radius + 30.0f && Distance2D(road, edge) < 120.0f) add(road, 0.0f);
+  }
+  std::sort(all.begin(), all.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+  std::vector<Vec> ways;
+  for (const auto& way : all) ways.push_back(way.second);
+  return ways;
 }
 
 // A car of the team's that is about to leave, with room in it.
@@ -413,7 +505,7 @@ bool GetAway(const Mission& m, uint32_t player, const Vec& from, float radius, u
   const int team = g_match.side[player];
   const Vec at = g.Coords(bot.ped);
   const uint32_t in = SitsIn(g, bot.ped);
-  const float away = Distance2D(at, from);
+  const float away = FromTheMiddle(at, from);
   if (away > radius + 8.0f) {
     if (leaving.since) REXLOG_INFO("[online] {} is out of the area after {} s", bot.name, (now - leaving.since) / 1000);
     leaving = {};
@@ -425,6 +517,18 @@ bool GetAway(const Mission& m, uint32_t player, const Vec& from, float radius, u
     leaving = {from, now};
     REXLOG_INFO("[online] {} leaves the area, {:.0f} m to go", bot.name, radius - away);
   }
+  // Walls all round, and the car finds no gate: an edge that is not far they reach on foot.
+  if (!leaving.nearer_at || Distance2D(at, leaving.to) < leaving.least - 6.0f) leaving.least = Distance2D(at, leaving.to), leaving.nearer_at = std::max(now, 1u);
+  if (in && !leaving.walks && !Flies(g, in) && AtTheControls(g, bot, in) && !g.Call(kIsThisModelABoat, {g.Call(kGetEntityModel, {in})}) && radius - away < 450.0f && now - leaving.nearer_at > (in == g_you.vehicle ? 60000u : 40000u)) {
+    REXLOG_INFO("[online] {} leaves the car, it finds no way out, {:.0f} m to go", bot.name, radius - away);
+    leaving.walks = true, leaving.since = leaving.nearer_at = now, leaving.tries = 0, leaving.to = {};
+  }
+  if (in && leaving.walks && AtTheControls(g, bot, in) && !Flies(g, in)) {
+    AtTheWheelOf(g, bot, in);
+    if (Speed(g, in) > 2.0f && bot.doing != Doing::kStopping) Halt(g, bot, now);
+    else Climb(g, bot, now);
+    return false;
+  }
   const uint32_t since = now - leaving.since;
   if (in && !AtTheControls(g, bot, in)) {  // is taken along; on foot when nobody drives, or the driver stays
     const uint32_t driver = g.Call(kGetPedInVehicleSeat, {in, kNone});
@@ -432,7 +536,7 @@ bool GetAway(const Mission& m, uint32_t player, const Vec& from, float radius, u
     if (now - leaving.stands > (!driver || g.Dead(driver) ? 3000u : PlayerBehind(g, driver) == 0 ? 60000u : 30000u)) Climb(g, bot, now);
     return false;
   }
-  if (!in && since < 20000)
+  if (!in && !leaving.walks && since < 20000)
     if (const uint32_t car = LiftFrom(g, player, at)) {
       Board(m, player, car, kAnySeat, now);
       return false;
@@ -446,16 +550,28 @@ bool GetAway(const Mission& m, uint32_t player, const Vec& from, float radius, u
         return false;
       }
   }
-  Vec way = away > 5.0f ? at - from : Vec{1, 0, 0};
-  if (Vec next; in && NextGoal(m, team, next) && Distance2D(next, from) > radius) way = next - from;
-  // No way out there: to one side of it, then to the other.
-  const int tries = int(since / 45000);
-  way = way.Turned(0.8f * float((tries + 1) / 2) * (tries % 2 ? 1.0f : -1.0f));
-  const float length = std::max(0.1f, std::hypot(way.x, way.y));
-  Vec to = from + Vec{way.x / length, way.y / length, 0} * (radius + (in ? 60.0f : 25.0f));
-  to.z = at.z;
-  if (Vec road; RoadNear(g, to, road) && Distance2D(road, from) > radius + 10.0f && Distance2D(road, to) < 150.0f) to = road;
-  else if (g.Call(kGetGroundZ, {F(to.x), F(to.y), F(at.z + 80.0f), g.Scratch()})) to.z = AsFloat(rd(g.base, g.Scratch())) + 1.0f;
+  // The edge just before them, when it is only a few steps; else by the nearest of the roads that lead out, or after a mate
+  // who has got out. When they get no nearer to it, by the next one, and in the end straight on, to one side and the other.
+  if (now - leaving.nearer_at > 45000) leaving.tries++, leaving.to = {}, leaving.nearer_at = now;
+  if (!leaving.to.x && !leaving.to.y) {
+    const std::vector<Vec> ways = Flies(g, in) || (!in && radius - away < 45.0f && !leaving.tries) ? std::vector<Vec>{} : WaysOut(m, player, from, radius, in != 0);
+    if (const size_t which = size_t(leaving.tries); which < ways.size() && which < 5) {
+      leaving.to = ways[which];
+      REXLOG_INFO("[online] {} leaves by {:.0f} {:.0f}, {:.0f} m, way {} of {}", bot.name, leaving.to.x, leaving.to.y, Distance2D(at, leaving.to), which + 1, ways.size());
+    } else {
+      Vec way = away > 5.0f ? at - from : Vec{1, 0, 0};
+      if (Vec next; in && NextGoal(m, team, next) && Distance2D(next, from) > radius) way = next - from;
+      const int tries = leaving.tries - int(std::min<size_t>(ways.size(), 5));
+      way = way.Turned(0.8f * float((tries + 1) / 2) * (tries % 2 ? 1.0f : -1.0f));
+      const float length = std::max({0.1f, std::fabs(way.x), std::fabs(way.y)});
+      Vec to = from + Vec{way.x / length, way.y / length, 0} * (radius + (in ? 60.0f : 25.0f));
+      to.z = at.z;
+      if (g.Call(kGetGroundZ, {F(to.x), F(to.y), F(at.z + 80.0f), g.Scratch()})) to.z = AsFloat(rd(g.base, g.Scratch())) + 1.0f;
+      leaving.to = to;
+    }
+    leaving.least = Distance2D(at, leaving.to), leaving.nearer_at = std::max(now, 1u);
+  }
+  const Vec to = leaving.to;
   if (in && Flies(g, in)) FlyTo(m, player, {to.x, to.y, std::max(at.z, to.z + 40.0f)}, 40.0f, false, now);
   else GoTo(m, player, to, now);
   return false;
@@ -1314,6 +1430,11 @@ bool Dives(const Mission& m, uint32_t player, uint32_t now, const Thing* instead
     s = {};
     return false;
   }
+  // A long way over the sea nobody swims: in a boat that lies near, and without one by land.
+  if (wet && goal->at.z > -2.0f && Distance2D(at, goal->at) > 150.0f) {
+    if (CrossesWater(m, player, goal->at, now)) return true;
+    if (Distance2D(at, goal->at) > 900.0f) return s = {}, false;
+  }
   if (!s.on || Distance(s.goal, goal->at) > 1.0f) {
     s = {}, s.on = true, s.goal = goal->at, s.since = s.said_at = now;
     ForTheWater(g, bot);
@@ -1422,6 +1543,7 @@ bool RidesAlong(const Mission& m, uint32_t player, uint32_t vehicle, uint32_t no
   const bool ashore = !g_you.boat && !g_you.swims && !g_you.vehicle;
   Vec to = g_you.at;
   if (ashore) {
+    if (PlayerIdles(now, 15000) && GoesAlong(m, player, now)) return true;
     to = Landing(g, g_you.at, at);
     if (Distance2D(at, to) < 14.0f || (Distance2D(at, to) < 30.0f && Speed(g, vehicle) < 1.0f && bot.doing == Doing::kElsewhere && now - bot.tasked_at > 4000) || bot.doing == Doing::kStopping) {
       if (Speed(g, vehicle) > 5.0f && bot.doing != Doing::kStopping) Halt(g, bot, now);
@@ -1429,6 +1551,8 @@ bool RidesAlong(const Mission& m, uint32_t player, uint32_t vehicle, uint32_t no
       return true;
     }
   } else {
+    // The player stays where they are, and a mate has something to do out there: with that one.
+    if (PlayerIdles(now, 15000) && GoesAlong(m, player, now)) return true;
     if (!g_you.moves && away < 28.0f) {
       Halt(g, bot, now);
       return true;
@@ -1571,6 +1695,175 @@ std::vector<Vec> ByWater(const Game& g, const Vec& from, const Vec& to) {
   return way;
 }
 
+// Out of a bay, a harbour or from a beach, where the cells above are far too coarse: over small ones that are looked at one
+// by one, to the edge of what is near, towards `aim`. Nothing when the straight way is free, or when there is none.
+std::vector<Vec> OutOfBay(const Game& g, const Vec& from, const Vec& aim) {
+  constexpr float kCell = 6.0f;
+  constexpr int kHalf = 22, kSide = 2 * kHalf + 1, kAll = kSide * kSide;
+  const auto At = [&](int i) { return from + Vec{float(i % kSide - kHalf) * kCell, float(i / kSide - kHalf) * kCell, 0}; };
+  std::vector<uint8_t> known(size_t(kAll), 0);  // 1 water, 2 none
+  const int start = kHalf * kSide + kHalf;
+  const auto Wet = [&](int i) {
+    uint8_t& k = known[size_t(i)];
+    float surface;
+    if (!k) k = i == start || WaterAt(g, At(i), surface) ? 1 : 2;
+    return k == 1;
+  };
+  const auto CellOf = [&](const Vec& v) {
+    const int x = int(std::lround((v.x - from.x) / kCell)) + kHalf, y = int(std::lround((v.y - from.y) / kCell)) + kHalf;
+    return x < 0 || y < 0 || x >= kSide || y >= kSide ? -1 : y * kSide + x;
+  };
+  const auto Free = [&](const Vec& a, const Vec& b) {
+    const float far = Distance2D(a, b);
+    for (float d = 0; d < far; d += kCell * 0.5f) {
+      const int i = CellOf(a + (b - a) * (d / far));
+      if (i < 0) return true;
+      if (!Wet(i)) return false;
+    }
+    return true;
+  };
+  if (Free(from, aim)) return {};
+  std::vector<float> cost(size_t(kAll), 1e9f);
+  std::vector<int> before(size_t(kAll), -1);
+  using Next = std::pair<float, int>;
+  std::priority_queue<Next, std::vector<Next>, std::greater<Next>> open;
+  const int goal = CellOf(aim);
+  cost[size_t(start)] = 0, open.push({Distance2D(from, aim), start});
+  int end = -1, nearest = start;
+  while (!open.empty()) {
+    const auto [guess, i] = open.top();
+    open.pop();
+    const float so_far = cost[size_t(i)];
+    if (guess > so_far + Distance2D(At(i), aim) + 0.5f) continue;
+    const int x = i % kSide, y = i / kSide;
+    if (Distance2D(At(i), aim) < Distance2D(At(nearest), aim)) nearest = i;
+    if (i == goal || (goal < 0 && (!x || !y || x == kSide - 1 || y == kSide - 1))) { end = i; break; }
+    for (int dy = -1; dy <= 1; ++dy)
+      for (int dx = -1; dx <= 1; ++dx) {
+        const int nx = x + dx, ny = y + dy;
+        if ((!dx && !dy) || nx < 0 || ny < 0 || nx >= kSide || ny >= kSide) continue;
+        const int n = ny * kSide + nx;
+        if (!Wet(n) || (dx && dy && (!Wet(y * kSide + nx) || !Wet(ny * kSide + x)))) continue;
+        bool beside = false;
+        for (int k = 0; k < 9 && !beside; ++k)
+          if (const int bx = nx + k % 3 - 1, by = ny + k / 3 - 1; bx >= 0 && by >= 0 && bx < kSide && by < kSide) beside = !Wet(by * kSide + bx);
+        const float c = so_far + kCell * (dx && dy ? 1.414f : 1.0f) * (beside ? 3.0f : 1.0f);
+        if (c < cost[size_t(n)]) cost[size_t(n)] = c, before[size_t(n)] = i, open.push({c + Distance2D(At(n), aim), n});
+      }
+  }
+  if (end < 0) end = nearest;  // it lies on the shore itself
+  std::vector<Vec> all, way;
+  for (int i = end; i >= 0 && i != start; i = before[size_t(i)]) all.push_back(At(i));
+  std::reverse(all.begin(), all.end());
+  Vec at = from;
+  for (size_t next = 0; next < all.size(); ++next) {
+    while (next + 1 < all.size() && next < 40 && Free(at, all[next + 1]) && Distance2D(at, all[next + 1]) < 60.0f) ++next;
+    at = all[next], way.push_back(at);
+  }
+  return way;
+}
+
+// Is that on an island, or on a beach no road leads to? And where a boat from here comes nearest to it.
+bool NoRoadTo(const Game& g, const Vec& to, const Vec& from, Vec& shore) {
+  constexpr float kFromTheShore = 130.0f, kFromTheRoad = 110.0f;
+  shore = Landing(g, to, from);
+  if (Distance2D(shore, to) > kFromTheShore) return false;
+  Vec road;
+  return !RoadNear(g, to, road) || Distance2D(road, to) > kFromTheRoad;
+}
+
+struct Crossing {
+  Vec to, swims_to, was;
+  uint32_t looked_at = 0, boat = 0, seen_at = 0, swam_at = 0, moved_at = 0, climbs_at = 0;
+  bool swims = false;
+};
+std::array<Crossing, kMaxPlayers> g_crossings;
+
+// On foot, with water between them and a place no road leads to, or on an island themselves with everything else beyond the
+// water: over it in a boat of the job that lies near, and when there is none, swimming. True while they are at it.
+bool CrossesWater(const Mission& m, uint32_t player, const Vec& to, uint32_t now) {
+  constexpr float kNear = 90.0f, kBoatAway = 160.0f, kFarthestSwim = 900.0f, kToTheEdge = 80.0f;
+  constexpr uint32_t kDriver = kNone;
+  static bool asked = false;  // the way to the boat is asked for here as well
+  if (asked) return false;
+  const Game& g = m.g;
+  Bot& bot = g_match.bots[player - 1];
+  Crossing& c = g_crossings[player];
+  const Vec at = g.Coords(bot.ped);
+  const float away = Distance2D(at, to);
+  if (away < kNear) return false;
+  const auto free_boat = [&](uint32_t vehicle) {
+    if (!vehicle || !g.Exists(vehicle) || !g.Call(kIsThisModelABoat, {g.Call(kGetEntityModel, {vehicle})}) || !g.Call(kIsVehicleDriveable, {vehicle, 0}) || !g.Call(kIsVehicleSeatFree, {vehicle, kDriver})) return false;
+    for (uint32_t p = 1; p <= g_match.bots.size(); p++)
+      if (p != player && g_crossings[p].boat == vehicle && now - g_crossings[p].seen_at < 4000) return false;
+    return Distance(g.Coords(vehicle), at) < kBoatAway;
+  };
+  if (!c.looked_at || now - c.looked_at > 5000 || Distance2D(c.to, to) > 60.0f) {
+    const bool swam = c.swims && now - c.swam_at < 15000;
+    c.looked_at = std::max(now, 1u), c.to = to, c.swims = false;
+    const uint32_t had = c.boat;
+    c.boat = 0;
+    const auto mostly_wet = [&](const Vec& end) {
+      const float whole = Distance2D(at, end), step = std::max(12.0f, whole / 80.0f);
+      int wet = 0, all = 0;
+      for (float d = step; d < whole; d += step, all++)
+        if (float surface; WaterAt(g, at + (end - at) * (d / whole), surface)) wet++;
+      return all && wet * 2 >= all;
+    };
+    Vec shore, road;
+    const bool there = NoRoadTo(g, to, at, shore) && mostly_wet(to);
+    const bool here = !there && away > 250.0f && NoRoadTo(g, at, to, shore) && RoadNear(g, at, road) && (Swims(g, bot.ped) || mostly_wet(road));
+    if (!there && !here) return false;
+    c.swims_to = here ? road : to;
+    // With somebody to bring, one that has a place for them.
+    const bool brings = g_errands[player].on && g_errands[player].carries && g_errands[player].thing.what == Class::kPerson;
+    float least = 1e9f;
+    for (uint32_t v = 0; v < 30; v++)
+      if (const uint32_t vehicle = m.Vehicle(v); free_boat(vehicle))
+        if (const float d = Distance(g.Coords(vehicle), at) - (vehicle == had ? 40.0f : 0.0f) + (brings && FreeSeats(g, vehicle) < 3 ? 100.0f : 0.0f); d < least) least = d, c.boat = vehicle;
+    const float over = Distance2D(at, c.swims_to);
+    c.swims = !c.boat && over < kFarthestSwim && (here || swam || Swims(g, bot.ped) || NoWayByCar(player, now) || (bot.no_way_at && now - bot.no_way_at < 60000 && Distance2D(bot.no_way_to, to) < 60.0f));
+    const char* const why = here ? "no road leads away from here," : "no road leads there,";
+    if (c.boat && c.boat != had) REXLOG_INFO("[online] {} takes a boat, {} {:.0f} m to {:.0f} {:.0f}", bot.name, why, away, to.x, to.y);
+    if (c.swims && !swam) REXLOG_INFO("[online] {} swims, {} {:.0f} m to {:.0f} {:.0f}", bot.name, why, over, c.swims_to.x, c.swims_to.y);
+  }
+  if (c.boat) {
+    c.seen_at = now;
+    asked = true;
+    Board(m, player, c.boat, kDriver, now);
+    asked = false;
+    return true;
+  }
+  if (!c.swims) return false;
+  Vec into = c.swims_to;
+  float surface = 0;
+  if (!Swims(g, bot.ped)) {
+    const Vec way = (into - at) * (1.0f / std::max(1.0f, Distance2D(at, into)));
+    float d = 4.0f;
+    while (d < kToTheEdge && !WaterAt(g, at + way * d, surface)) d += 4.0f;
+    if (d >= kToTheEdge) return false;
+    into = at + way * (d + 8.0f);
+  } else if (!WaterAt(g, at, surface)) {
+    surface = at.z;
+  }
+  // On a pier or behind a wall: over the rail, and when there is nothing to climb, a jump.
+  if (Distance2D(at, c.was) > 1.5f || now - c.swam_at > 5000) c.was = at, c.moved_at = now;
+  c.swam_at = std::max(now, 1u);
+  if (int32_t(now - c.climbs_at) < 2600) return true;
+  if (now - c.moved_at > 5000 && !Swims(g, bot.ped)) {
+    constexpr uint32_t kTaskClimb = 0x82D30118;
+    const bool climbs = (now / 3000) % 2 == 0;
+    g.Call(kSetEntityHeading, {bot.ped, F(HeadingOf(into - at))});
+    g.Call(climbs ? kTaskClimb : kTaskJump, {bot.ped, 1});
+    if (now - c.moved_at < 8000) REXLOG_INFO("[online] {} climbs over what stands between them and the water, at {:.0f} {:.0f} {:.0f}", bot.name, at.x, at.y, at.z);
+    c.climbs_at = now, bot.doing = Doing::kNothing;
+    return true;
+  }
+  ForTheWater(g, bot);
+  if (bot.doing != Doing::kElsewhere || now - bot.tasked_at > 4000) GoStraight(g, bot, {into.x, into.y, surface}, 3.0f, now);
+  return true;
+}
+
 // Out on the water, swimming or in a boat, with somewhere to go: a few strokes when it is near, into the boat they came in
 // when it is far, with that to the bank below the next road, and out. True while they are at it.
 bool FromTheWater(const Mission& m, uint32_t player, const Vec& to, uint32_t now) {
@@ -1578,7 +1871,9 @@ bool FromTheWater(const Mission& m, uint32_t player, const Vec& to, uint32_t now
   constexpr uint32_t kStaysAshore = 120000, kDriver = kNone;
   struct Voyage {
     uint32_t boat = 0, planned_at = 0, moved_at = 0, ashore_at = 0, seen_at = 0;
-    Vec bank, was;
+    Vec bank, was, to;
+    bool lands = false, close = false;  // at the shore of an island, not below a road; and that has been looked at from near
+    float left = 0;       // how far that was when it was planned
     uint32_t under_at = 0, under_seen = 0;  // below a deck: since when no nearer to it
     Vec under;
     float under_least = 0;
@@ -1590,6 +1885,7 @@ bool FromTheWater(const Mission& m, uint32_t player, const Vec& to, uint32_t now
   const Vec at = g.Coords(bot.ped);
   const uint32_t in = g.Call(kGetVehiclePedIsIn, {bot.ped, 0});
   const bool steers = in && g.Call(kIsThisModelABoat, {g.Call(kGetEntityModel, {in})}) && AtTheControls(g, bot, in);
+  if (!in && CrossesWater(m, player, to, now)) return true;
   if (!steers && (in || !Swims(g, bot.ped))) return false;
   const float away = Distance2D(at, to);
   if (now - v.seen_at > 15000) v.planned_at = 0;
@@ -1618,7 +1914,24 @@ bool FromTheWater(const Mission& m, uint32_t player, const Vec& to, uint32_t now
   }
   v.boat = in;
   if (wet) return Sails(m, player, to, now);
-  if (!v.planned_at || now - v.planned_at > 60000) {
+  const bool sees_it = v.lands && !v.close && Distance2D(at, v.bank) < 200.0f;  // from afar nobody knows where its land begins
+  if (!v.planned_at || now - v.planned_at > 60000 || (v.lands && Distance2D(v.to, to) > std::max(150.0f, 0.2f * away)) || sees_it) {
+    v.close = sees_it;
+    // An island, or a beach without a road: to the shore below it, unless that has led nowhere for a minute.
+    const bool in_vain = v.planned_at && v.lands && now - v.planned_at > 60000 && Distance2D(at, v.bank) > v.left - 80.0f;
+    Vec shore, ground = to;
+    // Somebody in an aircraft over the sea: nobody gets out there. To the player's shore, and from there they shoot.
+    if (float level; to.z - at.z > 8.0f && !g_you.vehicle && !g_you.swims && Distance2D(g_you.at, to) < 600.0f && WaterAt(g, to, level)) ground = g_you.at;
+    v.lands = NoRoadTo(g, ground, at, shore) && !in_vain;
+    if (v.lands) {
+      v.bank = shore, v.to = to, v.left = Distance2D(at, shore);
+      v.planned_at = v.moved_at = std::max(now, 1u), v.was = at;
+      REXLOG_INFO("[online] {} brings the boat to the shore at {:.0f} {:.0f}, {:.0f} m, {:.0f} m from what they are after", bot.name, v.bank.x, v.bank.y, v.left, Distance2D(shore, to));
+    } else {
+      v.planned_at = 0;
+    }
+  }
+  if (!v.planned_at || (!v.lands && now - v.planned_at > 60000)) {
     const uint32_t out = g.Scratch();
     if (!g.Call(kGetClosestVehicleNodeWithHeading, {F(at.x), F(at.y), F(at.z), out, out + 12, 0, F(3.0f), 0})) return Sails(m, player, to, now);
     v.bank = {AsFloat(rd(g.base, out)), AsFloat(rd(g.base, out + 4)), AsFloat(rd(g.base, out + 8))};
@@ -1697,10 +2010,13 @@ bool DivesThere(const Mission& m, uint32_t player, uint32_t now) {
   return Dives(m, player, now);
 }
 
-const Vec* UpFromTheWater(const Mission& m, uint32_t player) {
+bool SwimsOver(uint32_t player, uint32_t now) { return g_crossings[player].swims && now - g_crossings[player].swam_at < 3000; }
+
+const Vec* UpFromTheWater(const Mission& m, uint32_t player, uint32_t now) {
   const Game& g = m.g;
   const Bot& bot = g_match.bots[player - 1];
   if (!bot.ped || !Swims(g, bot.ped)) return nullptr;
+  if (const Vec* const car = CarAshore(g, player, now)) return car;
   if (OnErrand(player)) return &g_errands[player].thing.at;
   const Vec at = g.Coords(bot.ped);
   const Thing* goal = nullptr;
@@ -1771,7 +2087,7 @@ bool FollowsBySea(const Mission& m, uint32_t player, uint32_t now) {
 
 void ForgetPeople() {
   g_leads = {}, g_leaving = {}, g_guards = {}, g_posts = {};
-  g_you = {}, g_trail = {}, g_leap = {}, g_searches = {}, g_edges = {}, g_way_out = {};
+  g_you = {}, g_trail = {}, g_leap = {}, g_searches = {}, g_edges = {}, g_way_out = {}, g_crossings = {};
 }
 
 }  // namespace gtav::online::bots

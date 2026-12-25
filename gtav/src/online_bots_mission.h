@@ -158,9 +158,14 @@ void ForgetWheels();
 void KeepWorld(const Game& g, uint32_t now);
 void PastOpenDoors(const Game& g);
 void GoOnDuringScene(const Mission& m);
+uint32_t LedBy(const Game& g, uint32_t player);  // the one of the job's people a bot has with them, or none
 bool FromTheWater(const Mission& m, uint32_t player, const Vec& to, uint32_t now);  // out of the sea first, before a way over land
 bool OutOfYard(const Mission& m, uint32_t player, const Vec& to, uint32_t now);   // by the only lane there is
 bool LeavesBase(const Mission& m, uint32_t player, const Vec& to, uint32_t now);  // out of the army's base, by air only
+bool NoWayByCar(uint32_t player, uint32_t now);  // a car has just ended before a wall, or at the water
+// What has to be left is a square for the job, as wide to every side as its radius: how far out somebody is by that.
+inline float FromTheMiddle(const Vec& at, const Vec& middle) { return std::max(std::fabs(at.x - middle.x), std::fabs(at.y - middle.y)); }
+const Vec* CarAshore(const Game& g, uint32_t player, uint32_t now);  // the car they are walking to, or would, out of the water
 bool TakesCar(const Mission& m, uint32_t player, const Vec& to, uint32_t now);  // true while they get in or out
 // Called all the time. With a middle there is no road: straight there, and back to that point for who is stuck.
 void RoadTo(const Game& g, Bot& bot, const Vec& to, float speed, uint32_t now, const Vec* middle = nullptr);
@@ -182,6 +187,7 @@ bool InTheWay(const Game& g, uint32_t vehicle);  // does a car or another plane 
 bool ClearsTheWay(const Mission& m, uint32_t player, uint32_t plane, uint32_t now);  // before they get in; true while they are at it
 void PilotFrame(const Mission& m);  // once a frame
 bool OverWater(const Game& g, const Vec& at);
+bool RoadNear(const Game& g, const Vec& near, Vec& out);  // the point of a road closest to it
 bool LandsNear(const Game& g, uint32_t vehicle, const Vec& to);
 // Is the job lost with this vehicle, for any of the teams, as it stands now?
 inline bool MustLast(const Mission& m, uint32_t vehicle) {

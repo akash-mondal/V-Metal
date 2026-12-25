@@ -164,13 +164,13 @@ bool Report(const Mission& m, uint32_t teller, uint32_t who, Reached what, uint3
 
 bool Done(const Mission& m, uint32_t player, Reached what, uint32_t which, uint32_t now) { return Report(m, player, player, what, which, now); }
 
+bool Leads(const Mission& m, uint32_t player, uint32_t person) { return person < 64 && m.Slot(player, 97 + person / 32) >> (person % 32) & 1; }
+
 namespace {
 
 // ---- who does what ------------------------------------------------------------------------------
 
 constexpr float kNearBy = 260.0f;
-
-bool Leads(const Mission& m, uint32_t player, uint32_t person) { return person < 64 && m.Slot(player, 97 + person / 32) >> (person % 32) & 1; }
 
 bool TakenBy(const Mission& m, uint32_t player, const Thing& t) {
   if (player && g_errands[player].on && g_errands[player].thing.Is(t)) return true;
@@ -361,6 +361,21 @@ bool MatesHave(const Mission& m, const Thing& t, uint32_t but) {
   return false;
 }
 
+// Whoever has taken this on from far away, while the one who asks has nothing to do and stands much nearer.
+uint32_t FartherMate(const Mission& m, uint32_t player, const Thing& t, const Vec& at) {
+  constexpr float kFar = 120.0f, kMuchNearer = 0.35f;
+  const Game& g = m.g;
+  uint32_t holder = 0;
+  for (uint32_t p = 1; p <= g_match.bots.size(); p++) {
+    if (p == player || g_match.side[p] != g_match.side[player] || !g_errands[p].on || !g_errands[p].thing.Is(t)) continue;
+    const uint32_t ped = g_match.bots[p - 1].ped, in = g.Call(kGetVehiclePedIsIn, {ped, 0});
+    const float theirs = Distance(t.at, g.Coords(ped));
+    if (holder || g_errands[p].carries || theirs < kFar || Distance(t.at, at) > kMuchNearer * theirs || (in && AsFloat(g.Call(kGetEntitySpeed, {in})) > 8.0f)) return 0;
+    holder = p;
+  }
+  return holder;
+}
+
 bool Choose(const Mission& m, uint32_t player, const Vec& you, uint32_t now, Thing& out) {
   const Game& g = m.g;
   const int team = g_match.side[player], yours = g_match.side[0];
@@ -416,6 +431,8 @@ bool Choose(const Mission& m, uint32_t player, const Vec& you, uint32_t now, Thi
   const Vec at = g.Coords(bot.ped);
   float least = 1e9f;
   bool found = false;
+  uint32_t takes_over = 0;
+  const bool sails = wheel && g.Call(kIsThisModelABoat, {g.Call(kGetEntityModel, {sits})});
   for (size_t i = 0; i < open.size(); i++) {
     const Thing& t = open[i];
     const bool flees = t.what == Class::kPerson && t.kind == kDestroy && Drives(g, t.entity);
@@ -436,7 +453,7 @@ bool Choose(const Mission& m, uint32_t player, const Vec& you, uint32_t now, Thi
     // A mate is on the way to fly or drive them all, and the player does nothing for it: they get in there without them.
     const bool boards = IsVehicleToDrive(m, t) && DriverOf(t.which) && PlayerIdles(now);
     // Away from somewhere: together with the player, but not when they stay, and nobody who is out goes back in for them.
-    const bool gets_out = t.kind == kLeave && (PlayerIdles(now) || Distance(at, t.at) > t.radius);
+    const bool gets_out = t.kind == kLeave && (PlayerIdles(now) || FromTheMiddle(at, t.at) > t.radius);
     // A place that wants people of every team has nothing the player could do for them: they go there and wait.
     const bool everybody = t.what == Class::kPlace && t.kind == kGet && g.Global(InFile(t) + 68 + uint32_t(team)) >= 2;
     // Nor does anybody who is nearly there turn round to fetch the player.
@@ -451,15 +468,21 @@ bool Choose(const Mission& m, uint32_t player, const Vec& you, uint32_t now, Thi
     // Two may go after the same one, but rather each after their own.
     const bool prey = t.what == Class::kPerson && t.kind == kDestroy, had = !all && (TakenBy(m, 0, t) || ((own ? MatesHave(m, t, player) : SomebodyHas(m, t, player)) && !takes_them(t)));
     const bool along = !own && t.what == Class::kPlace && t.kind == kGet;  // or with a mate, before they look for a way where there is none
-    if (had && !prey && !along && !joins_them(t)) continue;
+    const uint32_t from = had && !prey && !along && t.kind != kLeave && !TakenBy(m, 0, t) && !joins_them(t) ? FartherMate(m, player, t, at) : 0;
+    if (had && !from && !prey && !along && !joins_them(t)) continue;
     // Of the far ones they take what is farthest from the player; what they have to get away from comes last.
     float away = own && photo ? 20000.0f - Distance(t.at, you) : Distance(t.at, at);
     if (t.what == Class::kPlace && t.kind == kGet && t.radius > 40.0f) away = std::max(0.0f, away - t.radius);  // a whole valley: they may stand in it already
     if (carries) away = -1;  // on their back already
     if (t.kind == kLeave) away += 1e6f;
-    if (had) away += along ? 4000.0f : 60.0f;
+    if (had && !from) away += along ? 4000.0f : 60.0f;
+    if (sails && prey && t.at.z > at.z + 12.0f && t.entity && g.Call(kGetVehiclePedIsIn, {t.entity, 0})) away += 2000.0f;  // in an aircraft: not from a boat
     if (int32_t(g_shunned[player].until - now) > 0 && Distance(t.at, g_shunned[player].at) < 3.0f) away += 5000.0f;
-    if (away < least) least = away, out = t, found = true;
+    if (away < least) least = away, out = t, found = true, takes_over = from;
+  }
+  if (takes_over) {
+    REXLOG_INFO("[online] {} takes it over from {}, who is much farther from it", bot.name, g_match.bots[takes_over - 1].name);
+    DropErrand(m, takes_over);
   }
   if (Testing() && !found && !open.empty()) {  // why does somebody stand about while there is work?
     static std::array<uint32_t, kMaxPlayers> told{};
@@ -525,8 +548,20 @@ bool Reach(const Mission& m, uint32_t player, const Vec& to, float within, uint3
   const uint32_t in = g.Call(kGetVehiclePedIsIn, {bot.ped, 0});
   const bool wheel = in && AtTheControls(g, bot, in), flies = in && Flies(g, in), own_car = InOwnCar(g, player);
   const auto climbs = [&] {
-    if (bot.doing != Doing::kStopping || now - bot.tasked_at > 5000)
-      g.Call(kTaskLeaveVehicle, {bot.ped, in, 0}), bot.doing = Doing::kStopping, bot.tasked_at = now;
+    // Rocks before every door: after a few tries they are out beside it.
+    struct ShutIn {
+      uint32_t vehicle = 0, since = 0, asked_at = 0;
+    };
+    static std::array<ShutIn, kMaxPlayers> s_shut_in{};
+    constexpr uint32_t kGivesUp = 12000, kAtOnce = 16;
+    ShutIn& shut = s_shut_in[player];
+    if (shut.vehicle != in || now - shut.asked_at > 3000) shut = {in, now};
+    shut.asked_at = now;
+    const bool blocked = now - shut.since > kGivesUp && AsFloat(g.Call(kGetEntitySpeed, {in})) < 1.0f;
+    if (bot.doing != Doing::kStopping || now - bot.tasked_at > 5000) {
+      if (blocked) REXLOG_WARN("[online] {} HELPED out of the car, no door of it opens at {:.0f} {:.0f} {:.0f}", bot.name, at.x, at.y, at.z);
+      g.Call(kTaskLeaveVehicle, {bot.ped, in, blocked ? kAtOnce : 0u}), bot.doing = Doing::kStopping, bot.tasked_at = now;
+    }
     return false;
   };
   // Not after somebody they have to bring aboard: for that it comes down again.
@@ -619,6 +654,50 @@ bool Board(const Mission& m, uint32_t player, uint32_t vehicle, uint32_t seat, u
   if (Distance(g.Coords(bot.ped), g.Coords(vehicle)) > 14.0f && !bot.boarding_at) {
     Reach(m, player, g.Coords(vehicle), 12.0f, now);
     return false;
+  }
+  // The game's own way into a boat begins at its side, and nobody of it swims or wades there: up to that first.
+  if (g.Call(kIsThisModelABoat, {g.Call(kGetEntityModel, {vehicle})})) {
+    struct Strokes {
+      uint32_t vehicle = 0, since = 0, seen_at = 0;
+      float least = 0;  // the nearest they have come, and when
+      uint32_t nearer_at = 0, busy_until = 0;
+      int tries = 0;
+    };
+    static std::array<Strokes, kMaxPlayers> s_strokes;
+    Strokes& s = s_strokes[player];
+    if (s.vehicle != vehicle || now - s.seen_at > 20000) s = {vehicle};
+    s.seen_at = now;
+    const Vec there = g.Coords(vehicle), here = g.Coords(bot.ped);
+    const bool stands = bot.boarding_at && now - bot.boarding_at > 4500 && AsFloat(g.Call(kGetEntitySpeed, {bot.ped})) < 0.5f && std::fabs(here.z - there.z) < 3.0f;
+    if (!s.since && (stands || g.Call(kIsPedSwimming, {bot.ped}))) s.since = std::max(now, 1u);
+    if (const float left = Distance2D(there, here); s.since && now - s.since < (s.tries ? 40000u : 14000u) && left > 3.0f) {
+      if (int32_t(now - s.busy_until) < 0) return bot.boarding_at = 0, false;
+      if (!s.nearer_at || left < s.least - 0.8f) s.least = left, s.nearer_at = now;
+      if (now - s.nearer_at > 2500) {
+        // A jetty between them and the boat: up on it, and when there is nothing to climb, round its end.
+        constexpr uint32_t kTaskClimb = 0x82D30118, kTaskJump = 0x82D2FDA0;
+        const Vec way = (there - here) * (1.0f / std::max(1.0f, left));
+        const int how = s.tries++ % 4;
+        if (how == 0) REXLOG_INFO("[online] {} has something between them and the boat, {:.0f} m from it, and climbs over", bot.name, left);
+        if (how < 3) {
+          g.Call(kSetEntityHeading, {bot.ped, F(HeadingOf(way))});
+          g.Call(how == 1 ? kTaskJump : kTaskClimb, {bot.ped, 1});
+        } else {
+          const float side = s.tries / 4 % 2 ? 9.0f : -9.0f;
+          const Vec beside = here + Vec{-way.y * side, way.x * side, 0};
+          g.Call(kTaskGoStraightToCoord, {bot.ped, F(beside.x), F(beside.y), F(beside.z), F(2.0f), kNone, F(40000.0f), F(0.3f)});
+        }
+        s.busy_until = now + (how < 3 ? 2200 : 4500), s.nearer_at = now, bot.doing = Doing::kNothing, bot.boarding_at = 0;
+        return false;
+      }
+      if (bot.boarding_at || bot.doing != Doing::kElsewhere || now - bot.tasked_at > 3000) {
+        g.Call(kRemovePedFromGroup, {bot.ped});
+        g.Call(kTaskGoStraightToCoord, {bot.ped, F(there.x), F(there.y), F(there.z), F(2.0f), kNone, F(40000.0f), F(0.3f)});
+        bot.doing = Doing::kElsewhere, bot.tasked_at = now;
+      }
+      bot.boarding_at = 0;
+      return false;
+    }
   }
   static std::array<uint32_t, kMaxPlayers> s_seats{};  // the seat each of them walks to
   uint32_t& walks_to = s_seats[player];
@@ -1578,7 +1657,7 @@ bool RunErrand(const Mission& m, uint32_t player, const Vec& you, uint32_t now) 
   Here& here = g_here[player];
   here = {};
   for (const Thing& t : g_things[size_t(team)])
-    if (t.what == Class::kPlace && Distance(g.Coords(bot.ped), t.at) < std::max(2.0f, t.radius)) (t.kind == kLeave ? here.leaves : here.in) = t.which;
+    if (const Vec at = g.Coords(bot.ped); t.what == Class::kPlace && (t.kind == kLeave ? FromTheMiddle(at, t.at) : Distance(at, t.at)) < std::max(2.0f, t.radius)) (t.kind == kLeave ? here.leaves : here.in) = t.which;
   const auto still_open = [&] {
     const auto& all = g_things[size_t(team)];
     return m.Rule(team) == e.rule && std::any_of(all.begin(), all.end(), [&](const Thing& t) { return t.Is(e.thing) && t.kind == e.thing.kind && !Finished(g, t); });
