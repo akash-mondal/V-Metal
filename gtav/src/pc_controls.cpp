@@ -1040,6 +1040,7 @@ REX_HOOK_RAW(sub_82CE9CA8) {
             gtav::native::DumpFromGuestFrame(at);
             REXLOG_INFO("[controls] debug snapdump: pitch {} then {} frames dumped from guest frame {}", arg, frames, at);
           }
+          if (cmd == "dumpmix") gtav::native::g_dump_mixes = std::max(1, std::atoi(arg.c_str()));
           if (cmd == "sweep") {  // "sweep <ticks> [amplitude deg] [period ticks]": camera pitch up/down each game tick
             g_sweep_total = g_sweep_steps = std::max(1, std::atoi(arg.c_str()));
             std::istringstream r(rest);

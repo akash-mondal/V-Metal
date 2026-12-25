@@ -2000,6 +2000,12 @@ struct ResolvedTexture {
   std::unique_ptr<RenderTextureView> bc1_view;
   uint32_t bc1_descriptor = 0;
   uint64_t bc1_serial = 0, bc1_dump_frame = ~0ull;
+  std::unique_ptr<RenderTexture> picture;  // what the DXT1 blocks in it show (UnpackBlocks)
+  std::unique_ptr<RenderTextureView> picture_view;
+  std::vector<std::pair<std::unique_ptr<RenderTextureView>, std::unique_ptr<RenderFramebuffer>>> picture_levels;
+  uint32_t levels_written = 0;  // bit per level a resolve went to
+  uint32_t picture_descriptor = 0, picture_swizzle = 0;
+  uint64_t picture_serial = 0, picture_frame = 0;
   std::unique_ptr<RenderTexture> portrait;  // a packed portrait as it was before the packing (KeepPortrait)
   std::unique_ptr<RenderTextureView> portrait_view;
   uint32_t portrait_descriptor = 0, portrait_size = 0;
@@ -2425,8 +2431,8 @@ struct Backend::Impl {
   // gtav_native_rect_gs is live (re-read every frame, for same-run comparisons): pipelines made
   // under the other value than the one the run started with get keys of their own (PipelineKey).
   bool rect_gs_capable = false, rect_gs_start = true;
-  std::unique_ptr<RenderShader> blit_vs, blit_ps, rectlist_gs, depth_ps, resolve_ps, depth_pack_ps, diag_flat_ps, alpha_ps;
-  std::unique_ptr<RenderPipeline> depth_pack_pipeline;
+  std::unique_ptr<RenderShader> blit_vs, blit_ps, rectlist_gs, depth_ps, resolve_ps, depth_pack_ps, diag_flat_ps, alpha_ps, blocks_ps;
+  std::unique_ptr<RenderPipeline> depth_pack_pipeline, blocks_pipeline;
   std::unique_ptr<RenderPipeline> depth_copy_pipeline;
   std::unordered_map<uint32_t, std::unique_ptr<RenderPipeline>> resolve_pipelines;  // by destination format
 
@@ -5347,6 +5353,7 @@ struct Backend::Impl {
     diag_flat_ps = CreateShader(device, g_native_diag_flat_ps, sizeof(g_native_diag_flat_ps), "PSDiagFlat");
     alpha_ps = CreateShader(device, g_native_alpha_ps, sizeof(g_native_alpha_ps), "PSAlpha");
     resolve_ps = CreateShader(device, g_native_resolve_ps, sizeof(g_native_resolve_ps), "PSResolve");
+    blocks_ps = CreateShader(device, g_native_blocks_ps, sizeof(g_native_blocks_ps), "PSBlocks");
     depth_pack_ps = CreateShader(device, g_native_depth_pack_ps, sizeof(g_native_depth_pack_ps), "PSDepthPack");
     {
       RenderGraphicsPipelineDesc dp;
@@ -5840,6 +5847,106 @@ struct Backend::Impl {
     return r.bc1_descriptor;
   }
 
+  // The skin of the online characters: the game mixes the mother's and the father's (and paints eyes, beard and tattoos
+  // on it), packs the mix into DXT1 blocks with a shader, one texel of a 16_16_16_16 target for each, and samples that as
+  // a texture of four times the size. The guest's memory never gets it, so everybody was plain brown clay, without eyes.
+  // Drawn out into a texture of its own here, which every GPU can sample.
+  std::vector<ResolvedTexture*> pictures;
+  uint32_t pictures_logged = 0;
+  uint32_t UnpackBlocks(RenderCommandList* list, uint32_t address, ResolvedTexture& r, const uint32_t words[6]) {
+    if (!r.texture || r.descriptor < kFirstTextureDescriptor || r.depth_copy || r.format != RenderFormat::R16G16B16A16_SNORM ||
+        (r.fetch_words[1] & 0x3F) != 26 || r.scale != 1.0f || r.layers != 1 || ((words[5] >> 9) & 3) != 1 || !blocks_ps)
+      return 0;
+    const uint32_t width = (words[2] & 0x1FFF) + 1, height = ((words[2] >> 13) & 0x1FFF) + 1, swizzle = (words[3] >> 1) & 0xFFF;
+    if (width != r.width * 4 || height != r.height * 4) return 0;
+    r.picture_frame = frame;
+    if (r.picture && r.picture_serial == r.serial && r.picture_swizzle == swizzle) return r.picture_descriptor;
+    if (!blocks_pipeline) {
+      RenderGraphicsPipelineDesc desc;
+      desc.pipelineLayout = layout.get();
+      desc.vertexShader = blit_vs.get();
+      desc.pixelShader = blocks_ps.get();
+      desc.renderTargetCount = 1;
+      desc.renderTargetFormat[0] = RenderFormat::R8G8B8A8_UNORM;
+      desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+      blocks_pipeline = device->createGraphicsPipeline(desc);
+      if (!blocks_pipeline) return 0;
+    }
+    const uint32_t levels = std::clamp(uint32_t(std::countr_one(r.levels_written)), 1u, r.mips);  // the smaller ones for afar
+    if (r.picture && (r.picture_swizzle != swizzle || r.picture_levels.size() != levels)) FreePicture(r);
+    if (!r.picture) {
+      // The people of a while ago are gone: their pictures go, the oldest first.
+      constexpr size_t kMost = GTAV_MOBILE ? 64 : 160;
+      while (pictures.size() >= kMost) {
+        const auto oldest = std::min_element(pictures.begin(), pictures.end(), [](const auto* a, const auto* b) { return a->picture_frame < b->picture_frame; });
+        if ((*oldest)->picture_frame + 120 > frame) break;
+        FreePicture(**oldest);
+      }
+      const uint32_t descriptor = AllocDescriptor();
+      if (descriptor < kFirstTextureDescriptor) return 0;
+      r.picture = device->createTexture(RenderTextureDesc::Texture(RenderTextureDimension::TEXTURE_2D, width, height, 1, levels, 1, RenderFormat::R8G8B8A8_UNORM, RenderTextureFlag::RENDER_TARGET));
+      RenderTextureViewDesc view = RenderTextureViewDesc::Texture2D(RenderFormat::R8G8B8A8_UNORM);
+      if (swizzle != 0x688) {
+        static constexpr RenderSwizzle kFrom[] = {RenderSwizzle::R, RenderSwizzle::G, RenderSwizzle::B, RenderSwizzle::A, RenderSwizzle::ZERO, RenderSwizzle::ONE, RenderSwizzle::ONE, RenderSwizzle::ONE};
+        view.componentMapping = RenderComponentMapping(kFrom[swizzle & 7], kFrom[(swizzle >> 3) & 7], kFrom[(swizzle >> 6) & 7], kFrom[(swizzle >> 9) & 7]);
+      }
+      r.picture_view = r.picture->createTextureView(view);
+      for (uint32_t level = 0; level < levels; level++) {
+        RenderTextureViewDesc one = RenderTextureViewDesc::Texture2D(RenderFormat::R8G8B8A8_UNORM);
+        one.mipSlice = level, one.mipLevels = 1, one.arraySize = 1;
+        auto target = r.picture->createTextureView(one);
+        const RenderTexture* colour = r.picture.get();
+        const RenderTextureView* to = target.get();
+        RenderFramebufferDesc fb(&colour, 1);
+        fb.colorAttachmentViews = &to, fb.colorDiscard = true;
+        auto framebuffer = device->createFramebuffer(fb);
+        r.picture_levels.emplace_back(std::move(target), std::move(framebuffer));
+      }
+      r.picture_descriptor = descriptor, r.picture_swizzle = swizzle;
+      texture_set->setTexture(descriptor, r.picture.get(), RenderTextureLayout::SHADER_READ, r.picture_view.get());
+      pictures.push_back(&r);
+    }
+    InvalidateDrawState();
+    list->setFramebuffer(nullptr);
+    bound_fb = nullptr;
+    Transition(list, r.texture.get(), RenderTextureLayout::SHADER_READ);
+    Transition(list, r.picture.get(), RenderTextureLayout::COLOR_WRITE);
+    for (uint32_t level = 0; level < levels; level++) {
+      const uint32_t w = std::max(1u, width >> level), h = std::max(1u, height >> level);
+      list->setFramebuffer(r.picture_levels[level].second.get());
+      PassBegin("unpack blocks");
+      pass_end = "unpack blocks";
+      list->setViewports(RenderViewport(0.0f, 0.0f, float(w), float(h)));
+      list->setScissors(RenderRect(0, 0, int32_t(w), int32_t(h)));
+      list->setGraphicsPipelineLayout(layout.get());
+      list->setPipeline(blocks_pipeline.get());
+      list->setGraphicsDescriptorSet(texture_set.get(), 0);
+      list->setGraphicsDescriptorSet(texture_set.get(), 1);
+      list->setGraphicsDescriptorSet(texture_set.get(), 2);
+      list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+      const int32_t push[6] = {int32_t(r.descriptor), 0, int32_t(level), 0, 0, 0};
+      list->setGraphicsPushConstants(0, push, 0, sizeof(push));
+      list->drawInstanced(3, 1, 0, 0);
+    }
+    list->setFramebuffer(nullptr);
+    Transition(list, r.picture.get(), RenderTextureLayout::SHADER_READ);
+    InvalidateDrawState();
+    r.picture_serial = r.serial;
+    if (pictures_logged++ < 40)
+      REXLOG_INFO("[blocks] {:08X} serial {}: {}x{} with {} levels unpacked, {} kept, words {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}", address, r.serial, width, height,
+                  levels, pictures.size(), words[0], words[1], words[2], words[3], words[4], words[5]);
+    return r.picture_descriptor;
+  }
+  void FreePicture(ResolvedTexture& r) {
+    dead_textures.push_back(std::move(r.picture));
+    dead_views.push_back(std::move(r.picture_view));
+    for (auto& [view, framebuffer] : r.picture_levels) dead_views.push_back(std::move(view)), dead_framebuffers.push_back(std::move(framebuffer));
+    r.picture_levels.clear();
+    pending_free_descriptors.push_back(r.picture_descriptor);
+    r.picture_descriptor = 0;
+    std::erase(pictures, &r);
+  }
+
   // *resolved (optional): the resolved (render-target) texture behind the descriptor, which
   // must be in SHADER_READ (and have its pending clears flushed) whenever a draw samples it; ~0
   // cast (kUnmemoizable) when the descriptor is a per-call view that must not be reused.
@@ -5894,12 +6001,22 @@ struct Backend::Impl {
           if (resolved) *resolved = kUnmemoizable;  // refreshed when the portrait is drawn again
           return bc1;
         }
+        if (uint32_t picture = UnpackBlocks(list, base & 0x1FFFFFFF, *r, words)) {
+          if (resolved) *resolved = kUnmemoizable;
+          return picture;
+        }
         static uint32_t rejected_logged = 0;
         if (rejected_logged++ < 100)
           REXLOG_INFO("[texture-fix] rejected resolve {:08X}: requested f{} {}x{}, resolved f{} {}x{}",
                       base & 0x1FFFFFFF, fetch_format, requested_width, requested_height, resolved_format,
                       r->width, r->height);
       } else {
+        if ((fetch_format == 19 || fetch_format == 20 || fetch_format == 49 || (fetch_format >= 58 && fetch_format <= 61)) && fetch_format != resolved_format) {
+          static std::set<uint64_t> seen;
+          if (seen.size() < 40 && seen.insert(uint64_t(fetch_format) << 32 | resolved_format << 24 | requested_width << 12 | r->width).second)
+            REXLOG_INFO("[blocks] {:08X} asked for as f{} {}x{}, there is f{} {}x{}", base & 0x1FFFFFFF, fetch_format, requested_width, requested_height,
+                        resolved_format, r->width, r->height);
+        }
         if (dim == 1 && !(words[0] >> 31) && (r->fetch_words[0] >> 31))
           if (uint32_t untiled = LinearViewOfTiled(list, base & 0x1FFFFFFF, *r, words)) {
             if (resolved) *resolved = kUnmemoizable;
@@ -10037,6 +10154,7 @@ struct Backend::Impl {
     auto& variants = resolved_by_address[base];
     if (std::find(variants.begin(), variants.end(), variant) == variants.end()) variants.push_back(variant);
     dst.serial = ++resolve_serial;
+    dst.levels_written |= 1u << rc.dest_level;
     std::memcpy(dst.fetch_words, words, sizeof(dst.fetch_words));
     if (depth_resolve) resolved_depth[base] = variant;
     StampResolve(base, dw, dh);
@@ -10378,6 +10496,13 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     }
     dump_on_vs_seen = seen;
   }
+  if (!requested && g_dump_mixes.load(std::memory_order_relaxed) > 0)
+    for (const auto& rc : f.resolves) {
+      const uint32_t* w = rc.dest_words + 7;
+      if ((w[1] & 0x3F) != 26 || (w[2] & 0x1FFF) != 63) continue;
+      requested = true, g_dump_mixes--;
+      break;
+    }
   s.dumping = requested || (dump_at > 0 && f.index >= uint64_t(dump_at) && s.dump_frame == 0);
   if (s.dumping) {
     s.dump_frame = f.index;
@@ -11229,6 +11354,8 @@ void Backend::WriteDump() {
   s.dump_readback->unmap();
   REXLOG_INFO("[native] dumped {} resolves of frame {} to {}", s.dump_infos.size(), s.dump_frame, dir);
 }
+
+std::atomic<int> g_dump_mixes{0};
 
 void CycleDiagMode() { SetDiagMode(g_diag_mode.load() + 1); }
 

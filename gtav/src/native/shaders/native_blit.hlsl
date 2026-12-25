@@ -188,6 +188,26 @@ float4 PSResolve(float4 position : SV_Position) : SV_Target {
     return v;
 }
 
+// A texture the game packed on the GPU: each texel of the 16_16_16_16 source is one DXT1 block (two 5:6:5 colours and
+// 2 bits for each of its 4x4 texels). Drawn at four times the size it gives the picture (Backend::UnpackBlocks).
+// SourceMinusDest.x: which of its levels.
+float3 From565(uint c) {
+    return float3(float((c >> 11) & 31) / 31.0, float((c >> 5) & 63) / 63.0, float(c & 31) / 31.0);
+}
+
+float4 PSBlocks(float4 position : SV_Position) : SV_Target {
+    uint2 at = uint2(position.xy);
+    float4 v = round(clamp(g_Textures[g_Push.TextureIndex].Load(int3(at >> 2, g_Push.SourceMinusDest.x)), -1.0, 1.0) * 32768.0);
+    // The upper half of the values is negative here: made positive before the conversion, which loses them otherwise.
+    uint4 half_words = uint4(min(lerp(v, v + 65536.0, step(v, -0.5)), 65535.0));
+    uint pick = ((half_words.z | (half_words.w << 16)) >> (2 * ((at.x & 3) + 4 * (at.y & 3)))) & 3;
+    float3 a = From565(half_words.x), b = From565(half_words.y);
+    if (pick == 0) return float4(a, 1.0);
+    if (pick == 1) return float4(b, 1.0);
+    if (half_words.x > half_words.y) return float4(pick == 2 ? (2.0 * a + b) / 3.0 : (a + 2.0 * b) / 3.0, 1.0);
+    return pick == 2 ? float4(0.5 * (a + b), 1.0) : float4(0.0, 0.0, 0.0, 0.0);
+}
+
 // Xenos 20e4 (k_24_8_FLOAT depth: 4-bit exponent, 20-bit mantissa), as Xenia converts it.
 uint Float32To20e4(float f) {
     if (!(f > 0.0)) return 0;

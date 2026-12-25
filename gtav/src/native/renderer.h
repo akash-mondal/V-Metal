@@ -49,6 +49,8 @@ void RequestCapture();
 void SetPlayerPose(float x, float y, float z, float heading, int context);
 // Debug (snapdump): a frame dump starting at this guest frame (gtav_native_dump_frames frames).
 void DumpFromGuestFrame(uint64_t frame);
+// Debug (dumpmix): a dump of the next frames in which the game packs a 16_16_16_16 picture into DXT1 blocks (skin mixes).
+extern std::atomic<int> g_dump_mixes;
 // Debug (shots): a screenshot of each of the next frames (into the shot folder).
 void ShotBurst(int frames);
 
