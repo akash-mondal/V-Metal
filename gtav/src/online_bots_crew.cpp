@@ -146,7 +146,39 @@ struct Claim {
 };
 std::array<Claim, kMaxPlayers> g_claims{};
 
+// Who is called aboard by the pilot, into what, and how long that is meant.
+struct Called {
+  uint32_t vehicle = 0, until = 0;
+};
+std::array<Called, kMaxPlayers> g_called{};
+
 }  // namespace
+
+// Into a seat of it where nobody looks: from inside nobody sees who gets in behind.
+bool PutAboard(const Mission& m, uint32_t player, uint32_t vehicle) {
+  const Game& g = m.g;
+  const Bot& bot = g_match.bots[player - 1];
+  if (!bot.ped || g.Dead(bot.ped) || !FreeSeats(g, vehicle) || !Unseen(g, bot.ped) || !(SitsIn(g, 0, vehicle) || !g.OnScreen(g.Coords(vehicle), 4.0f))) return false;
+  const float away = Distance(g.Coords(bot.ped), g.Coords(vehicle));
+  g.Call(kClearPedTasksImmediately, {bot.ped});
+  g.Call(kSetPedIntoVehicle, {bot.ped, vehicle, SeatToTake(m, vehicle, g_match.side[player], player)});
+  REXLOG_WARN("[online] {} HELPED aboard, was {:.0f} m away", bot.name, away);
+  return true;
+}
+
+// Called aboard: into it, before anything else. True while they are on the way to a seat.
+bool ComesAboard(const Mission& m, uint32_t player, uint32_t now) {
+  const Game& g = m.g;
+  Bot& bot = g_match.bots[player - 1];
+  Called& c = g_called[player];
+  if (!c.vehicle) return false;
+  if (int32_t(c.until - now) <= 0 || !g.Exists(c.vehicle) || g.Call(kGetVehiclePedIsIn, {bot.ped, 0}) == c.vehicle) {
+    c = {}, bot.boarding_at = 0;
+    return false;
+  }
+  Board(m, player, c.vehicle, SeatToTake(m, c.vehicle, g_match.side[player], player), now);
+  return true;
+}
 
 // Where the job has them, at a gun, or anywhere. The guns are left to the player as long as they are not aboard.
 uint32_t SeatToTake(const Mission& m, uint32_t vehicle, int team, uint32_t player) {
@@ -200,10 +232,13 @@ struct Wheel {
   uint32_t waits_for = kNone, waits_since = 0, said_at = 0;
   uint32_t told_rule = kNone, told_at = 0, hook_since = 0;
   uint32_t with_since = 0;  // the player sits in it
+  float whole = 0;          // how whole it was when they got in
+  uint32_t whole_since = 0;
   uint32_t creeps_since = 0;
   Vec goes_to;  // and whether they get any nearer to it
   float nearest = 1e9f;
   uint32_t nearest_at = 0, drives_at = 0;
+  Vec left_from;  // on the way out of somewhere: where it was when it last got on
 };
 constexpr uint32_t kOther = 30;  // what the player sits in when it is none of the job's
 constexpr uint32_t kRelationshipBetweenPeds = 0x82D0DCB0;
@@ -344,6 +379,9 @@ struct {
 } g_parked;
 bool Parked(const Mission& m, uint32_t vehicle) {
   if (g_parked.vehicle != vehicle || !vehicle || Distance2D(m.g.Coords(vehicle), g_parked.at) > 12.0f) return false;
+  Vec from;
+  float radius = 0;
+  if (LeavesArea(m, g_match.side[0], from, radius) && Distance(from, g_parked.goal) < 5.0f) return true;
   const Goal goal = GoalFor(m, g_match.side[0]);
   return goal && Distance(goal.at, g_parked.goal) < 5.0f;
 }
@@ -531,7 +569,7 @@ bool WheelWaits(const Mission& m, int team) {
   return std::any_of(g_wheels.begin(), g_wheels.end(), [&](const Wheel& w) { return w.duty && w.who && g_match.side[w.who] == team && w.in_since && w.waits_for == 0 && m.g.Exists(w.vehicle); });
 }
 
-void ForgetWheels() { g_wheels = {}, g_other_wheels = {}, g_wings = {}, g_parked = {}; }
+void ForgetWheels() { g_called = {}, g_wheels = {}, g_other_wheels = {}, g_wings = {}, g_parked = {}; }
 
 // ---- at the wheel -------------------------------------------------------------------------------
 
@@ -1257,14 +1295,48 @@ void AtTheWheel(const Mission& m, uint32_t player, uint32_t v, Wheel& w, uint32_
   }
   w.waits_for = kNone;
   // Those who come along with the player and stand beside it get in first.
-  // Nobody comes after a boat or an aircraft on their own: those wait longer, and for who is farther off.
+  // Nobody comes after a boat or an aircraft on their own: that waits longer, for the whole team and for who is farther
+  // off, and calls them, whatever they are at. Not for ever, not while it is shot to pieces, not when the clock runs out.
   const bool only_way = flies || g.Call(kIsThisModelABoat, {bot.vehicle_model});
-  if (with_you && now - w.with_since < (only_way ? 45000u : 12000u) && (!flies || height < 4.0f) && FreeSeats(g, vehicle))
-    for (uint32_t p = 1; p <= g_match.bots.size(); p++)
-      if (p != player && g_match.with_player[p] && Alive(g, p) && !g.Call(kGetVehiclePedIsIn, {PedOf(g, p), 0}) && MayRide(m, vehicle, g_match.side[p]) && Distance(g.Coords(PedOf(g, p)), g.Coords(vehicle)) < (only_way ? 70.0f : 25.0f)) {
-        if (!flies) Halt(g, bot, now);
-        return;
+  const uint32_t since = std::max(w.with_since, w.in_since), stands = now - since;
+  if (w.whole_since != since) w.whole_since = since, w.whole = AsFloat(g.Call(kGetVehicleEngineHealth, {vehicle}));
+  const bool hurry = only_way && stands > 20000 && (TimePresses(m, now) || AsFloat(g.Call(kGetVehicleEngineHealth, {vehicle})) < w.whole - 250.0f);
+  struct Comes {
+    uint32_t vehicle = 0, since = 0, nearer_at = 0;
+    float least = 1e9f;
+  };
+  static std::array<Comes, kMaxPlayers> comes;
+  const bool calls = only_way && v < 30 && g.Call(kGetVehicleMaxNumberOfPassengers, {vehicle}) > 1;
+  if ((with_you || calls) && !hurry && stands < (only_way ? 75000u : 12000u) && (!flies || height < 4.0f)) {
+    uint32_t seats = FreeSeats(g, vehicle);
+    bool waits = false;
+    for (uint32_t p = 1; p <= g_match.bots.size() && seats; p++) {
+      if (p == player || !Alive(g, p) || !MayRide(m, vehicle, g_match.side[p])) continue;
+      const uint32_t sits = g.Call(kGetVehiclePedIsIn, {PedOf(g, p), 0});
+      const uint32_t other = VehicleOfErrand(p);  // on the way to one of their own
+      const bool called = calls && g_match.side[p] == team && !AtWork(p) && (other == kNone || other == v);
+      if (sits == vehicle || (sits && (!called || Flies(g, sits))) || !((with_you && g_match.with_player[p]) || called)) continue;
+      const float away = Distance(g.Coords(PedOf(g, p)), g.Coords(vehicle));
+      if (away > (only_way ? 320.0f : 25.0f)) continue;
+      Comes& c = comes[p];
+      if (c.vehicle != vehicle || c.since != since) {
+        c = {vehicle, since, now, away};
+        if (away > 25.0f) REXLOG_INFO("[online] {} stays down for {}, {:.0f} m away", bot.name, NameOf(p), away);
       }
+      if (away < c.least - 3.0f) c.least = away, c.nearer_at = now;
+      if (away > 25.0f && now - c.nearer_at > 20000) {  // finds no way to it
+        if (!called || away > 150.0f || !PutAboard(m, p, vehicle)) continue;
+        seats--;
+        continue;
+      }
+      if (called) g_called[p] = {vehicle, std::max(1u, now + 1500)};
+      waits = true, seats--;
+    }
+    if (waits) {
+      if (!flies) Halt(g, bot, now);
+      return;
+    }
+  }
   if (flies && LiftsLoad(m, player, vehicle, now)) return;
   if (flies && AirAct(m, player, vehicle, now)) return;
   // Something behind the truck, or something to put there.
@@ -1302,6 +1374,18 @@ void AtTheWheel(const Mission& m, uint32_t player, uint32_t v, Wheel& w, uint32_
   if (with_you || flies) next(team);
   if (goal.kind == kDestroy && goal.entity && AirDestroy(m, player, goal.entity, now)) return;
   const Vec here = g.Coords(vehicle);
+  // Out of somewhere, with the player beside them who waits for just that. When it does not get out they leave it there.
+  Vec from;
+  float radius = 0;
+  if (!goal && with_you && LeavesArea(m, yours, from, radius) && Distance2D(here, from) < radius + 8.0f) {
+    if (Distance2D(from, w.goes_to) > 5.0f || now - w.drives_at > 3000 || Distance2D(here, w.left_from) > 8.0f) w.goes_to = from, w.left_from = here, w.nearest_at = now;
+    w.drives_at = now;
+    if (flies || now - w.nearest_at < 40000) return void(GetAway(m, player, from, radius, now));
+    if (g_parked.vehicle != vehicle) REXLOG_INFO("[online] {} does not get out of there with the car, on foot then", bot.name);
+    g_parked = {vehicle, here, from};
+    if (Halt(g, bot, now)) GetOut(g, bot);
+    return;
+  }
   if (flies) {
     if (goal) {
       const bool up = goal.kind == kDestroy || goal.radius > 60 || OverGround(g, goal.at);

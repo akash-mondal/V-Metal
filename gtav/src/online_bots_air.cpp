@@ -1375,17 +1375,26 @@ namespace {
 
 struct Shooter {
   uint32_t craft = 0, shot_at = 0, seen_at = 0, left_at = 0, shots = 0, since = 0;
+  uint32_t picked_at = 0, harmed_at = 0, burst_at = 0;  // when they chose it; when it was last hit by anybody; their next made rounds
+  float whole = 0;
+  bool told = false;
 };
 std::array<Shooter, kMaxPlayers> g_shooters;
 
 // On foot or in a car, at an aircraft: rockets that follow it, and between them what they carry.
 bool FromTheGround(const Mission& m, uint32_t player, uint32_t craft, uint32_t now) {
-  constexpr uint32_t kHoming = 0x63AB0442, kRockets = 0xB1CA77B1;
+  constexpr uint32_t kHoming = 0x63AB0442, kRockets = 0xB1CA77B1, kGetVehiclePetrolTankHealth = 0x82D50A68;
   const Game& g = m.g;
   Bot& bot = g_match.bots[player - 1];
   Shooter& s = g_shooters[player];
+  // Several of them up there, and asked about one after the other: first the one they have begun with, as long as they see it.
+  constexpr uint32_t kSticks = 6000;
+  if (s.craft && s.craft != craft && now - std::max(s.picked_at, s.seen_at) < kSticks && g.Exists(s.craft) && !g.Dead(s.craft) && Height(g, s.craft) > 8.0f && Distance(g.Coords(bot.ped), g.Coords(s.craft)) < 260.0f)
+    if (const uint32_t pilot = g.Call(kGetPedInVehicleSeat, {s.craft, kNone}); pilot && !g.Dead(pilot)) craft = s.craft;
+  // Too far off for anything they carry, and not theirs to go after: whatever is nearer.
+  if (g_match.side[player] == g_match.side[0] && Distance(g.Coords(bot.ped), g.Coords(craft)) > 300.0f) return false;
   if (s.craft != craft) {
-    s = {}, s.craft = craft;
+    s = {}, s.craft = craft, s.picked_at = now;
     REXLOG_INFO("[online] {} shoots at an aircraft from the ground, {:.0f} m away", bot.name, Distance(g.Coords(bot.ped), g.Coords(craft)));
   }
   const uint32_t in = g.Call(kGetVehiclePedIsIn, {bot.ped, 0});
@@ -1410,6 +1419,23 @@ bool FromTheGround(const Mission& m, uint32_t player, uint32_t craft, uint32_t n
   if (sees) s.seen_at = now;
   if (!sees || !s.since) s.since = std::max(now, 1u);
   if (Jammed(g, bot, s.since, now)) g.Call(kClearPedTasksImmediately, {bot.ped}), s.shot_at = 0;
+  const float whole = AsFloat(g.Call(kGetVehicleEngineHealth, {craft})) + AsFloat(g.Call(kGetVehiclePetrolTankHealth, {craft})) + float(int32_t(g.Call(kGetEntityHealth, {craft})));
+  if (!s.harmed_at || whole < s.whole - 3.0f) s.harmed_at = std::max(now, 1u);
+  s.whole = whole;
+  const uint32_t in_vain = now - s.harmed_at;
+  // High up or far off, where nothing they carry gets to: below it, and at it again from there.
+  if (sees && s.shots > 1 && in_vain > 12000 && in_vain % 24000 > 12000 && away > 135.0f && Distance2D(at, there) > 40.0f) {
+    s.shot_at = 0, s.since = now;
+    GoTo(m, player, {there.x, there.y, at.z}, now);
+    return true;
+  }
+  if (sees && in_vain > 45000 && Passed(now, s.burst_at)) {
+    if (!s.told) REXLOG_WARN("[online] {} HELPED: nothing they fire gets up to the aircraft, {:.0f} m away, its rounds are made for it", bot.name, away);
+    s.told = true, s.burst_at = now + uint32_t(Random(120.0f, 700.0f));
+    const float spread = 0.6f + away * (0.006f + 0.016f * (1.0f - bot.skill));
+    const Vec from = at + (there - at) * (1.5f / std::max(away, 1.0f)) + Vec{0, 0, 0.5f}, to = there + Vec{Random(-spread, spread), Random(-spread, spread), Random(-spread, spread) * 0.4f};
+    g.Call(kShootSingleBullet, {F(from.x), F(from.y), F(from.z), F(to.x), F(to.y), F(to.z), 60, 1, bot.weapon, bot.ped, 1, 0, F(-1.0f)});
+  }
   if (s.shot_at && now - s.shot_at < 4600 && (sees || now - s.seen_at < 1500)) return true;
   if (!sees) {
     if (with_you && away > 200.0f) return false;

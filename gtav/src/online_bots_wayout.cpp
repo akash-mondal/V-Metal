@@ -25,6 +25,7 @@ struct Cell {
   int from = -1;
   float cost = 0;
   bool done = false;
+  bool ledge = false;  // up onto it with the hands
 };
 
 struct Search {
@@ -237,6 +238,10 @@ struct Afoot {
   Vec stuck_at, goal, origin;
   uint32_t stuck_since = 0;
   int stuck = 0, tries = 0;
+  bool wet = false;  // out of the water: from the surface up onto a quay, and on from there
+  float surface = -1e6f;
+  uint32_t pulls_at = 0;
+  bool felt_none = false;
   std::vector<Cell> cells;
   std::unordered_map<uint64_t, int> index;
   std::priority_queue<std::pair<float, int>, std::vector<std::pair<float, int>>, std::greater<>> open;
@@ -285,6 +290,39 @@ void WedgedAgain(Bot& bot, const Vec& at, uint32_t now) {
   a.stuck++;
 }
 
+namespace {
+
+constexpr float kAfloat = 1.0f;  // how far below the surface the feet of someone who swims count
+
+// The hands are on the edge: up over it, as anyone gets out of a basin.
+void PullsUp(const Game& g, Bot& bot, Afoot& a, const Vec& at, uint32_t now) {
+  constexpr uint32_t kTaskClimb = 0x82D30118, kSetEntityVelocity = 0x82C9C2A0, kIsPedClimbing = 0x82D0CC48;
+  if (g.Call(kIsPedClimbing, {bot.ped})) return a.got_on_at = now, void();
+  const Vec edge = a.way[a.next], in = edge - at;
+  const float flat = std::max(0.1f, Distance2D(in, {}));
+  if (!a.pulls_at || now - a.pulls_at > 12000) {
+    a.pulls_at = std::max(now, 1u);
+    g.Call(kSetEntityHeading, {bot.ped, F(HeadingOf(in))});
+    g.Call(kTaskClimb, {bot.ped, 1});
+    bot.doing = Doing::kElsewhere, bot.tasked_at = now;
+    return;
+  }
+  const uint32_t held = now - a.pulls_at;
+  if (held < 2500) return;
+  a.got_on_at = now - 2000;
+  if (held > 8000) {
+    g.Call(kClearPedTasksImmediately, {bot.ped});
+    g.Call(kSetEntityCoordsNoOffset, {bot.ped, F(edge.x), F(edge.y), F(edge.z + 1.0f), 0, 0, 0});
+    REXLOG_WARN("[online] {} HELPED over an edge of {:.1f} m", bot.name, edge.z + 1.0f - at.z);
+    a.pulls_at = 0;
+    return;
+  }
+  const bool over = at.z - 1.0f > edge.z + 0.1f;
+  g.Call(kSetEntityVelocity, {bot.ped, F(in.x / flat * (over ? 2.5f : 0.5f)), F(in.y / flat * (over ? 2.5f : 0.5f)), F(over ? 0.8f : 4.0f)});
+}
+
+}  // namespace
+
 // True while they feel their way or walk it.
 bool FeelsWay(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t now) {
   Afoot& a = g_afoot[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
@@ -301,16 +339,20 @@ bool FeelsWay(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t no
     int found = -1;
     bool ended = false;
     for (int n = 0; n < 40 && found < 0; n++) {
-      if (a.open.empty() || a.cells.size() > kMostCells) { ended = true; break; }
+      if (a.open.empty() || a.cells.size() > (a.wet ? 3 * kMostCells : kMostCells)) { ended = true; break; }
       const int which = a.open.top().second;
       a.open.pop();
       if (a.cells[which].done) continue;
       a.cells[which].done = true;
       const Vec here = a.cells[which].at;
       const float cost = a.cells[which].cost, left = Distance2D(here, a.goal);
+      if (a.wet && left < 1.6f && std::fabs(here.z + 1.0f - a.goal.z) < 1.2f) {
+        found = which;
+        break;
+      }
       // There, or far enough round for the game to find the rest by itself.
-      if ((left < 2.0f && std::fabs(here.z + 1.0f - a.goal.z) < 2.5f) || (left < 6.5f && LineFree(g, here + Vec{0, 0, 1.0f}, a.goal, bot.ped, 7, 1 | 16)) ||
-          (Distance2D(here, a.origin) > 22.0f && left < Distance2D(a.origin, a.goal) - 14.0f)) {
+      if (!a.wet && ((left < 2.0f && std::fabs(here.z + 1.0f - a.goal.z) < 2.5f) || (left < 6.5f && LineFree(g, here + Vec{0, 0, 1.0f}, a.goal, bot.ped, 7, 1 | 16)) ||
+          (Distance2D(here, a.origin) > 22.0f && left < Distance2D(a.origin, a.goal) - 14.0f))) {
         found = which;
         break;
       }
@@ -318,27 +360,48 @@ bool FeelsWay(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t no
         for (int dy = -1; dy <= 1; dy++) {
           if (!dx && !dy) continue;
           Vec next{here.x + Afoot::kPace * float(dx), here.y + Afoot::kPace * float(dy), here.z};
-          if (!g.Call(kGetGroundZ, {F(next.x), F(next.y), F(here.z + 1.2f), g.Scratch()})) continue;
-          next.z = AsFloat(rd(g.base, g.Scratch()));
           const float length = Distance2D(here, next);
-          if (std::fabs(next.z - here.z) > 0.9f * length || Distance2D(next, a.origin) > Afoot::kMost || a.Walled(here, next) || !Passes(g, bot.ped, here, next)) continue;
+          const bool swims = a.wet && here.z < a.surface - 0.5f;
+          bool pulls = false;
+          if (swims && g.Call(kGetGroundZ, {F(next.x), F(next.y), F(a.surface + 2.0f), g.Scratch()})) next.z = AsFloat(rd(g.base, g.Scratch())), pulls = next.z > a.surface - 0.1f;
+          if (!pulls) {
+            if (g.Call(kGetGroundZ, {F(next.x), F(next.y), F(here.z + 1.2f), g.Scratch()})) next.z = AsFloat(rd(g.base, g.Scratch()));
+            else if (swims) next.z = a.surface - kAfloat;
+            else continue;
+            if (a.wet) next.z = std::max(next.z, a.surface - kAfloat);
+          }
+          if (Distance2D(next, a.origin) > Afoot::kMost || a.Walled(here, next)) continue;
+          // Up out of the water as far as arms reach, with nothing over them and room to stand.
+          const Vec high{here.x, here.y, next.z};
+          if (pulls ? !LineFree(g, here + Vec{0, 0, 1.0f}, high + Vec{0, 0, 1.6f}, bot.ped, 7, 1 | 2 | 16) || !Passes(g, bot.ped, high, next) : std::fabs(next.z - here.z) > 0.9f * length && !(swims && here.z < a.surface - kAfloat - 0.1f)) continue;
+          // A slope or stairs rise evenly; a ledge or the side of a staircase does so all at once, and nobody walks up that:
+          // over it with the hands, where there is room.
+          bool ledge = false;
+          if (!pulls && next.z - here.z > 0.45f && here.z > a.surface - 0.5f) {
+            const Vec half = (here + next) * 0.5f;
+            ledge = g.Call(kGetGroundZ, {F(half.x), F(half.y), F(half.z + 1.0f), g.Scratch()}) && std::fabs(AsFloat(rd(g.base, g.Scratch())) - half.z) > 0.3f;
+            if (ledge && (!a.wet || !Passes(g, bot.ped, high, next))) continue;
+          }
+          if (!pulls && !ledge && !Passes(g, bot.ped, here, next)) continue;
+          const float so_far = cost + length + (ledge ? 4.0f : 0.0f);
           const auto [known, fresh] = a.index.try_emplace(Afoot::Key(next - a.origin), int(a.cells.size()));
-          if (fresh) a.cells.push_back({next, which, cost + length, false});
-          else if (Cell& c = a.cells[known->second]; c.done || c.cost <= cost + length) continue;
-          else c.from = which, c.cost = cost + length, c.at = next;
-          a.open.push({cost + length + Distance2D(next, a.goal), known->second});
+          if (fresh) a.cells.push_back({next, which, so_far, false, ledge});
+          else if (Cell& c = a.cells[known->second]; c.done || c.cost <= so_far) continue;
+          else c.from = which, c.cost = so_far, c.at = next, c.ledge = ledge;
+          a.open.push({so_far + Distance2D(next, a.goal) + (a.wet ? 1.5f * std::fabs(next.z + 1.0f - a.goal.z) : 0.0f), known->second});
         }
     }
     if (found < 0 && !ended) return true;
     std::vector<Vec> steps;
-    for (int c = found; c >= 0; c = a.cells[c].from) steps.push_back(a.cells[c].at);
-    std::reverse(steps.begin(), steps.end());
+    std::vector<bool> ledges;
+    for (int c = found; c >= 0; c = a.cells[c].from) steps.push_back(a.cells[c].at), ledges.push_back(a.cells[c].ledge);
+    std::reverse(steps.begin(), steps.end()), std::reverse(ledges.begin(), ledges.end());
     // Straight wherever one sees from one step to a later one.
     for (size_t i = 0; i < steps.size();) {
       a.way.push_back(steps[i]);
       size_t far = i + 1;
-      for (size_t j = i + 2; j < steps.size() && j < i + 8; j++)
-        if (std::fabs(steps[j].z - steps[i].z) < 0.3f * Distance2D(steps[i], steps[j]) + 0.2f && !a.Walled(steps[i], steps[j]) && Passes(g, bot.ped, steps[i], steps[j])) far = j;
+      for (size_t j = i + 2; j < steps.size() && j < i + 8 && !ledges[j - 1] && !ledges[j]; j++)
+        if ((!a.wet || (steps[i].z < a.surface - 0.5f) == (steps[j].z < a.surface - 0.5f)) && std::fabs(steps[j].z - steps[i].z) < 0.3f * Distance2D(steps[i], steps[j]) + 0.2f && !a.Walled(steps[i], steps[j]) && Passes(g, bot.ped, steps[i], steps[j])) far = j;
       i = far;
     }
     const size_t looked = a.cells.size();
@@ -348,8 +411,8 @@ bool FeelsWay(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t no
       // Shut in by what stands about. Out by a few metres when nobody sees it.
       const float away = Distance2D(at, to);
       Vec next;
-      a.walls.clear();
-      if (++a.tries > 1 && !g.OnScreen(at, 1.5f) && SafePlace(g, at + (to - at) * (std::min(12.0f, 0.7f * away) / std::max(1.0f, away)), next) && Distance2D(next, to) < away && std::fabs(next.z - at.z) < 5.0f) {
+      a.walls.clear(), a.felt_none = true;
+      if (++a.tries > 1 && !a.wet && !g.OnScreen(at, 1.5f) && SafePlace(g, at + (to - at) * (std::min(12.0f, 0.7f * away) / std::max(1.0f, away)), next) && Distance2D(next, to) < away && std::fabs(next.z - at.z) < 5.0f) {
         g.Call(kSetEntityCoords, {bot.ped, F(next.x), F(next.y), F(next.z), 1, 0, 0, 1});
         REXLOG_WARN("[online] {} HELPED: {:.0f} m on, shut in on foot", bot.name, Distance(next, at));
         a.tries = 0;
@@ -358,9 +421,15 @@ bool FeelsWay(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t no
     }
     REXLOG_INFO("[online] {} feels a way on foot from {:.0f} {:.0f} {:.0f}, after {} places and {} ms: {} legs to {:.0f} {:.0f} {:.0f}", bot.name, a.origin.x, a.origin.y, a.origin.z, looked, now - a.begun, a.way.size(),
                 a.way.back().x, a.way.back().y, a.way.back().z);
-    a.state = Afoot::kWalks, a.next = 1, a.told_at = 0, a.got_on_at = now, a.tries = 0;
+    a.felt_none = false, a.state = Afoot::kWalks, a.next = 1, a.told_at = 0, a.got_on_at = now, a.tries = 0;
   }
   if (Distance2D(a.goal, to) > 8.0f) return over(0), false;  // somewhere else now
+  // Four times a second: whoever is on the way up, no longer in the water and not yet over the edge, is pushed on.
+  const bool rises = a.pulls_at && now - a.pulls_at < 9000 && feet.z > a.surface - 0.9f && Distance2D(at, a.way[a.next]) > 0.7f;
+  if (a.wet && a.way[a.next].z > a.surface - 0.1f && Distance2D(at, a.way[a.next]) < 3.0f && (Swims(g, bot.ped) || rises)) return PullsUp(g, bot, a, at, now), true;
+  // A ledge on dry land: walked up to, and then over it.
+  if (a.wet && a.way[a.next].z - feet.z > 0.5f && Distance2D(at, a.way[a.next]) < 2.3f && (a.pulls_at || now - a.got_on_at > 2500)) return PullsUp(g, bot, a, at, now), true;
+  a.pulls_at = 0;
   if (Distance2D(at, a.way[a.next]) < 0.8f && std::fabs(feet.z - a.way[a.next].z) < 1.6f) {
     a.told_at = 0, a.got_on_at = now;
     if (++a.next >= a.way.size()) {
@@ -379,6 +448,213 @@ bool FeelsWay(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t no
   const Vec& leg = a.way[a.next];
   g.Call(kTaskGoStraightToCoord, {bot.ped, F(leg.x), F(leg.y), F(leg.z + 1.0f), F(2.0f), kNone, F(40000.0f), F(0.3f)});
   a.told_at = std::max(now, 1u), bot.doing = Doing::kGoing, bot.tasked_at = now;
+  return true;
+}
+
+// ---- out of the water -----------------------------------------------------------------------------
+
+namespace {
+
+// Where the ways on foot begin that lead on to a place up on a ship, a pier or a quay. No question to the game tells which
+// parts of its ways hang together, so somebody unseen is put on each likely spot and asked for the way from there.
+struct Shore {
+  struct Spot {
+    Vec at;
+    enum State { kOpen, kAsked, kLeads, kNot } state = kOpen;
+  };
+  struct Scout {
+    uint32_t ped = 0, since = 0;
+    size_t spot = 0;
+  };
+  Vec goal, from;
+  bool on = false, whole = false;  // looked all round
+  int ring = 0;
+  uint32_t used_at = 0, none_at = 0;
+  std::vector<Spot> spots;
+  std::array<Scout, 3> scouts{};
+};
+Shore g_shore;
+
+struct Leaves {
+  bool on = false;
+  bool dry = false;  // not out of the water, but from one part of the ways to another that the game has not joined to it
+  uint32_t no_way_at = 0, times = 0;
+  Vec no_way_to;
+  size_t spot = 0;
+  uint32_t since = 0, rests_until = 0;
+  int failed = 0;
+  std::vector<size_t> not_there;  // spots they found no way to
+};
+std::array<Leaves, kMaxPlayers> g_leaves;
+
+void Dismiss(const Game& g) {
+  for (auto& s : g_shore.scouts) g.Delete(s.ped);
+}
+
+// Looks round for such spots, some each time, and asks from the nearest first. True when all is known.
+bool AsksRound(const Game& g, const Bot& bot, const Vec& at, float surface, bool dry, uint32_t now) {
+  constexpr std::array<float, 8> kRings{0.0f, 5.0f, 10.0f, 16.0f, 23.0f, 31.0f, 40.0f, 50.0f};
+  constexpr std::array<float, 4> kHigh{1.5f, 5.5f, 9.5f, 14.0f};
+  Shore& s = g_shore;
+  if (size_t(s.ring) < kRings.size()) {
+    const float ring = kRings[size_t(s.ring++)];
+    for (int i = 0; i < (ring > 0 ? 10 : 1); i++)
+      for (const float high : kHigh) {
+        const Vec near = Vec{at.x, at.y, dry ? at.z + 1.3f * high - 9.0f : surface + high} + Vec{0, ring, 0}.Turned(0.6283f * (float(i) + 0.5f * float(s.ring % 2)));
+        Vec spot;
+        if (!SafePlace(g, near, spot) || (dry ? std::fabs(spot.z - at.z) > 14.0f || Distance(spot, at) < 2.5f : spot.z < surface + 0.4f || spot.z > surface + 20.0f) || Distance2D(spot, near) > 14.0f || Distance2D(spot, at) > 55.0f) continue;
+        if (std::none_of(s.spots.begin(), s.spots.end(), [&](const Shore::Spot& o) { return Distance(o.at, spot) < 4.0f; })) s.spots.push_back({spot});
+      }
+    if (size_t(s.ring) == kRings.size())
+      std::sort(s.spots.begin(), s.spots.end(), [&](const Shore::Spot& a, const Shore::Spot& b) { return Distance(a.at, at) < Distance(b.at, at); });
+    return false;
+  }
+  constexpr uint32_t kGetNavmeshRouteResult = 0x82D3CEE8, kNoRoute = 2, kRoute = 3, kAsks = 2500;
+  bool busy = false;
+  for (auto& scout : s.scouts) {
+    if (scout.ped) {
+      auto& spot = s.spots[scout.spot];
+      const uint32_t route = g.Call(kGetNavmeshRouteResult, {scout.ped});
+      if (route != kRoute && route != kNoRoute && now - scout.since < kAsks) { busy = true; continue; }
+      spot.state = route == kRoute ? Shore::Spot::kLeads : Shore::Spot::kNot;
+      // Those beside it on the same floor hang together with it, one way or the other.
+      if (spot.state == Shore::Spot::kNot)
+        for (auto& o : s.spots)
+          if (o.state == Shore::Spot::kOpen && std::fabs(o.at.z - spot.at.z) < 0.5f && Distance2D(o.at, spot.at) < 9.0f) o.state = Shore::Spot::kNot;
+      g.Delete(scout.ped);
+    }
+    const auto next = std::find_if(s.spots.begin(), s.spots.end(), [](const Shore::Spot& o) { return o.state == Shore::Spot::kOpen; });
+    if (next == s.spots.end()) continue;
+    const Vec& from = next->at;
+    scout.ped = g.Call(kCreatePed, {26, g.Call(kGetEntityModel, {bot.ped}), F(from.x), F(from.y), F(from.z), 0, 0, 0});
+    if (!scout.ped) continue;
+    next->state = Shore::Spot::kAsked, scout.spot = size_t(next - s.spots.begin()), scout.since = now, busy = true;
+    g.Call(kSetEntityVisible, {scout.ped, 0, 0});
+    g.Call(kSetBlockingOfNonTemporaryEvents, {scout.ped, 1});
+    g.Call(kTaskFollowNavMeshToCoord, {scout.ped, F(s.goal.x), F(s.goal.y), F(s.goal.z), F(1.0f), 20000, F(1.0f), 0, F(40000.0f)});
+  }
+  return !busy;
+}
+
+}  // namespace
+
+void ForgetShore() { g_shore = {}, g_leaves = {}; }
+
+// Somebody swims, and what they are after lies up on a ship or a quay with no way on foot from the water: to its edge, up
+// over it, and by its steps to where the ways begin. Or they stand on a part of the ways the game has not joined to the
+// rest: over to that. True while they are at it.
+bool LeavesWater(const Game& g, uint32_t player, const Vec* to, uint32_t now) {
+  Bot& bot = g_match.bots[player - 1];
+  Leaves& l = g_leaves[player];
+  Shore& s = g_shore;
+  if (s.on && !std::any_of(g_leaves.begin(), g_leaves.end(), [](const Leaves& o) { return o.on; }) && now - s.used_at > 5000) Dismiss(g);
+  const bool swims = Swims(g, bot.ped);
+  if (l.on && l.dry && swims) l.dry = false, g_afoot[size_t(&bot - g_match.bots.data()) % kMaxPlayers].wet = false;  // fallen in
+  if (!l.on) {
+    // The game has found no way on foot to what they are to do, or several times to where they want to follow: it may only be
+    // a gap between two parts of its map.
+    if (!swims && bot.no_way_at && bot.no_way_at != l.no_way_at) {
+      l.times = Distance(bot.no_way_to, l.no_way_to) < 8.0f && bot.no_way_at - l.no_way_at < 60000 ? l.times + 1 : 1;
+      l.no_way_at = bot.no_way_at, l.no_way_to = bot.no_way_to;
+    }
+    l.dry = !swims;
+    if (l.dry) to = l.no_way_at && now - l.no_way_at < 4000 && l.times > (OnErrand(player) && Distance(g_errands[player].thing.at, l.no_way_to) < 4.0f ? 0u : 2u) ? &l.no_way_to : nullptr;
+    if (!to || int32_t(now - l.rests_until) < 0) return false;
+  }
+  const auto ends = [&](uint32_t rest) {
+    l.on = false, l.rests_until = now + rest, l.times = 0;
+    Afoot& mine = g_afoot[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+    mine.Clear(), mine.state = Afoot::kIdle, mine.wet = false, mine.surface = -1e6f, mine.stuck = 0, bot.doing = Doing::kNothing;
+    return false;
+  };
+  const Vec at = g.Coords(bot.ped);
+  float surface = at.z + 0.2f;
+  if (g.Call(kGetWaterHeight, {F(at.x), F(at.y), F(std::max(at.z, 0.0f) + 20.0f), g.Scratch()})) surface = std::max(surface, AsFloat(rd(g.base, g.Scratch())));
+  if (!l.on) {
+    const float far = Distance2D(*to, at);
+    if (l.dry ? far < 4.0f || far > 330.0f || std::fabs(to->z - at.z) > 40.0f : to->z < surface + 1.0f || to->z > surface + 40.0f || far > 330.0f || at.z < surface - 6.0f) return false;
+    const bool others = std::any_of(g_leaves.begin(), g_leaves.end(), [&](const Leaves& o) { return &o != &l && o.on; });
+    if (l.dry && s.on && (Distance(s.goal, *to) > 6.0f || Distance2D(s.from, at) > 40.0f)) {
+      if (others) return false;  // one question at a time
+      Dismiss(g), s = {};
+    }
+    if (!s.on || Distance(s.goal, *to) > 6.0f) {
+      // The same ship, another place on it: what has led to one of them leads to the other.
+      const bool same = s.on && Distance(s.goal, *to) < 330.0f && std::any_of(s.spots.begin(), s.spots.end(), [](const Shore::Spot& o) { return o.state == Shore::Spot::kLeads; });
+      if (!same && others) return false;
+      if (!same) Dismiss(g), s = {}, s.on = true, s.from = at;
+      s.goal = *to;
+    }
+    if (s.none_at && now - s.none_at < 60000) return false;
+    if (s.none_at) Dismiss(g), s = {}, s.on = true, s.from = at, s.goal = *to;
+    l.on = true, l.spot = SIZE_MAX, l.since = now, l.rests_until = 0, l.failed = 0, l.not_there.clear();
+  }
+  s.used_at = now;
+  if (!swims && g.Call(kGetVehiclePedIsIn, {bot.ped, 0})) return ends(5000);
+  if (l.spot == SIZE_MAX) {
+    if (!swims && !l.dry) return ends(3000);
+    if (bot.doing != Doing::kElsewhere) g.Call(kClearPedTasks, {bot.ped}), bot.doing = Doing::kElsewhere, bot.tasked_at = now;
+    // The nearest of those that lead on.
+    float least = 1e9f;
+    size_t best = SIZE_MAX, leads = 0;
+    for (size_t i = 0; i < s.spots.size(); i++)
+      if (s.spots[i].state == Shore::Spot::kLeads && std::find(l.not_there.begin(), l.not_there.end(), i) == l.not_there.end())
+        if (const float d = Distance(s.spots[i].at, at) + 2.0f * std::fabs(s.spots[i].at.z - at.z); d < least) least = d, best = i, ++leads;
+    if ((best == SIZE_MAX || (leads < 3 && now - l.since < 4000 && l.not_there.empty())) && !s.whole && now - l.since < 40000) return s.whole = AsksRound(g, bot, at, surface, l.dry, now), true;
+    Dismiss(g);
+    for (auto& spot : s.spots)
+      if (spot.state == Shore::Spot::kAsked) spot.state = Shore::Spot::kOpen;
+    // What they want is itself on a part that nothing leads to, and near.
+    if (best == SIZE_MAX && l.dry && Distance2D(at, s.goal) < 48.0f) s.spots.push_back({s.goal, Shore::Spot::kNot}), best = s.spots.size() - 1, least = Distance(at, s.goal);
+    if (best == SIZE_MAX) {
+      REXLOG_INFO("[online] {} finds no place around from which a way leads to {:.0f} {:.0f} {:.0f}, {} looked at", bot.name, s.goal.x, s.goal.y, s.goal.z, s.spots.size());
+      s.none_at = std::max(now, 1u);
+      return ends(60000);
+    }
+    l.spot = best, l.since = now;
+    const Vec& spot = s.spots[best].at;
+    REXLOG_INFO("[online] {} {}, the way on begins at {:.0f} {:.0f} {:.0f}, {:.0f} m off", bot.name, l.dry ? "crosses a gap in the ways" : "gets out of the water", spot.x, spot.y, spot.z, least);
+  }
+  if (l.spot >= s.spots.size()) return ends(3000);
+  const Vec goal = s.spots[l.spot].at;
+  Afoot& mine = g_afoot[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  if (!swims && Distance2D(at, goal) < 2.0f && std::fabs(at.z - goal.z) < 2.0f) {
+    REXLOG_INFO("[online] {} {} and goes on on foot", bot.name, l.dry ? "is across" : "is out of the water");
+    bot.no_way_at = 0;
+    return ends(3000);
+  }
+  if (l.dry && (now - l.since > 60000 || l.failed > 3)) {  // no way after all: the old means
+    REXLOG_INFO("[online] {} does not get across, {:.0f} m are left", bot.name, Distance(at, goal));
+    return ends(60000);
+  }
+  if (now - l.since > 100000 || l.failed > 3) {
+    g.Call(kClearPedTasksImmediately, {bot.ped});
+    g.Call(kSetEntityCoords, {bot.ped, F(goal.x), F(goal.y), F(goal.z), 1, 0, 0, 1});
+    REXLOG_WARN("[online] {} HELPED out of the water, to {:.0f} {:.0f} {:.0f}, {:.0f} m", bot.name, goal.x, goal.y, goal.z, Distance(at, goal));
+    return ends(3000);
+  }
+  // Too far to feel the whole way: nearer first, along the surface.
+  if (swims && Distance2D(at, goal) > 48.0f && (mine.state == Afoot::kIdle || !mine.wet)) {
+    if (bot.doing != Doing::kGoing || now - bot.tasked_at > 5000) {
+      g.Call(kTaskGoStraightToCoord, {bot.ped, F(goal.x), F(goal.y), F(surface), F(2.0f), kNone, F(40000.0f), F(0.5f)});
+      bot.doing = Doing::kGoing, bot.tasked_at = now;
+    }
+    return true;
+  }
+  if (!swims && StandsAndFights(g, bot, now)) return mine.got_on_at = now, bot.doing = Doing::kNothing, true;
+  if (mine.state == Afoot::kIdle || !mine.wet) {
+    mine.Clear(), mine.state = Afoot::kLooks, mine.goal = goal, mine.origin = {at.x, at.y, at.z - 1.0f}, mine.begun = mine.seen_at = now;
+    mine.wet = true, mine.surface = l.dry ? at.z - 60.0f : surface, mine.pulls_at = 0;
+    mine.cells.push_back({mine.origin, -1, 0, false}), mine.index[Afoot::Key({})] = 0, mine.open.push({0.0f, 0});
+  }
+  if (!FeelsWay(g, bot, at, goal, now) && !(Distance2D(at, goal) < 2.5f && std::fabs(at.z - goal.z) < 2.0f)) {
+    mine.wet = false;
+    if (mine.felt_none && std::count_if(s.spots.begin(), s.spots.end(), [](const Shore::Spot& o) { return o.state == Shore::Spot::kLeads; }) > int(l.not_there.size()) + 1 && l.not_there.size() < 6) {
+      l.not_there.push_back(l.spot), l.spot = SIZE_MAX;  // not to that one: the next
+    } else {
+      l.failed++;
+    }
+  }
   return true;
 }
 

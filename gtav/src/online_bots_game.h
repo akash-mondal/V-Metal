@@ -542,6 +542,7 @@ bool InBase(const Vec& at);
 const Vec* BaseGate(const Vec& at, const Vec& to);  // where cars stop when the way leads into the army's base, which is shut
 bool WalksIntoBase(const Game& g, Bot& bot, uint32_t now);  // from there on foot
 void WalkTo(const Game& g, Bot& bot, const Vec& to, uint32_t now);  // every few seconds, until they are there
+bool StandsAndFights(const Game& g, const Bot& bot, uint32_t now);  // true while they are left to it
 bool GetsUpFromWater(const Game& g, Bot& bot, const Vec& to, bool begins, uint32_t now);  // onto a deck, when nobody sees it
 void RunOn(const Game& g, const Bot& bot, uint32_t until);  // on foot, whoever shoots at them
 void EndRun(const Game& g, const Bot& bot);  // no longer on through the fire of others, but back at them
@@ -556,6 +557,8 @@ bool LooksForWayOut(const Bot& bot);  // they stand still for it
 bool OnWayOut(const Bot& bot);       // and drive it
 void WedgedAgain(Bot& bot, const Vec& at, uint32_t now);  // on foot, between things the game's own ways do not know of
 bool FeelsWay(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t now);  // round those: true while they are at it
+bool LeavesWater(const Game& g, uint32_t player, const Vec* to, uint32_t now);  // up onto a ship or a quay, when what they want is there: true while they are at it
+void ForgetShore();
 bool WayOut(const Game& g, Bot& bot, const Vec& to, uint32_t now);  // off a car park's roof, out of a yard: true while they are at it
 void Ram(const Game& g, Bot& bot, uint32_t prey, const Vec& way, bool legs, uint32_t now);
 bool BackIn(const Game& g, Bot& bot, uint32_t now);

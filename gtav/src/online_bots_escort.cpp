@@ -1697,6 +1697,18 @@ bool DivesThere(const Mission& m, uint32_t player, uint32_t now) {
   return Dives(m, player, now);
 }
 
+const Vec* UpFromTheWater(const Mission& m, uint32_t player) {
+  const Game& g = m.g;
+  const Bot& bot = g_match.bots[player - 1];
+  if (!bot.ped || !Swims(g, bot.ped)) return nullptr;
+  if (OnErrand(player)) return &g_errands[player].thing.at;
+  const Vec at = g.Coords(bot.ped);
+  const Thing* goal = nullptr;
+  for (const Thing& t : g_things[size_t(g_match.side[player])])
+    if (t.what == Class::kPlace && (t.kind == kGet || t.kind == kHold) && (!goal || Distance(t.at, at) < Distance(goal->at, at))) goal = &t;
+  return goal ? &goal->at : nullptr;
+}
+
 // The job is somewhere else by now, and they are still in a flooded tunnel: on to its end first. No other way leads out.
 bool LeavesTunnel(const Mission& m, uint32_t player, uint32_t now) {
   const Game& g = m.g;
@@ -1708,6 +1720,20 @@ bool LeavesTunnel(const Mission& m, uint32_t player, uint32_t now) {
   if (std::any_of(all.begin(), all.end(), [](const Thing& t) { return t.what == Class::kPlace && (t.kind == kGet || t.kind == kHold); })) return false;
   const Thing out = g_way_out;
   return Dives(m, player, now, &out);
+}
+
+// The player is in the water below or has been, and what the team has to do lies up where the bot stands, on a ship or a
+// quay: nobody goes down again for that.
+bool WorkIsUp(const Mission& m, uint32_t player) {
+  const Game& g = m.g;
+  const uint32_t ped = g_match.bots[player - 1].ped;
+  if (Swims(g, ped) || (!g_you.swims && g_trail.way.size() < 3)) return false;
+  float low = g_you.at.z;
+  for (const Vec& w : g_trail.way) low = std::min(low, w.z);
+  const Vec at = g.Coords(ped);
+  if (at.z < low + 1.2f) return false;
+  const auto& all = g_things[size_t(g_match.side[player])];
+  return std::any_of(all.begin(), all.end(), [&](const Thing& t) { return (t.kind == kGet || t.kind == kHold) && t.at.z > low + 3.0f && Distance2D(t.at, at) < 330.0f; });
 }
 
 // After the player over a cliff, through the water, or on a ride of their own. To be asked before
@@ -1729,7 +1755,7 @@ bool FollowsBySea(const Mission& m, uint32_t player, uint32_t now) {
   // Where the game knows the water, theirs is the way: nobody turns round in a tunnel to where the player got in.
   const bool both_swim = g_you.swims && Swims(g, bot.ped), knows = g_searches[player].on && g_searches[player].known, ahead = both_swim && !knows && PlayerSwimsAhead(m, player);
   if (team == g_match.side[0] && (PlayerIdles(now) || (both_swim && !ahead))) {
-    if (ahead && SwimsAfter(m, player, now)) return true;
+    if (ahead && !WorkIsUp(m, player) && SwimsAfter(m, player, now)) return true;
     if (Dives(m, player, now)) return true;
   }
   if (!along) return team != g_match.side[0] && Dives(m, player, now);
@@ -1739,6 +1765,7 @@ bool FollowsBySea(const Mission& m, uint32_t player, uint32_t now) {
     Board(m, player, g_you.vehicle, kAnySeat, now);
     return true;
   }
+  if (WorkIsUp(m, player)) return false;
   return SwimsAfter(m, player, now) || ComesAshore(m, player, now);
 }
 

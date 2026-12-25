@@ -146,6 +146,8 @@ void ForgetErrands();
 
 // Who drives (online_bots_crew.cpp).
 void ShareWheels(const Mission& m, uint32_t now);  // every few frames
+bool ComesAboard(const Mission& m, uint32_t player, uint32_t now);  // called to a seat by whoever flies it
+bool PutAboard(const Mission& m, uint32_t player, uint32_t vehicle);  // by us, where nobody sees it; false when it can't be
 bool Drives(const Mission& m, uint32_t player, uint32_t now);  // whoever has the wheel of something that counts now
 bool MeetsThem(const Mission& m, uint32_t player, uint32_t vehicle, uint32_t now);  // an aircraft that others bring somebody to
 bool KeepsDriving(const Mission& m, uint32_t player, uint32_t vehicle, uint32_t now);  // at another wheel; false when it is not for them

@@ -76,6 +76,7 @@ bool EnoughForAll(const Mission& m, int team, const Thing& t);  // are there sev
 bool IsClock(const Mission& m, const Thing& t);         // only there to keep a rule open for a time
 bool After(uint32_t player, uint32_t ped);              // to take him out
 bool AtWork(uint32_t player);                           // with their hands, on an object
+uint32_t VehicleOfErrand(uint32_t player);              // the vehicle of the job's they are to take or to bring, or kNone
 
 // Who sits where in the vehicles of the job, and who drives (online_bots_crew.cpp).
 uint32_t Aboard(const Mission& m, uint32_t v, int team);  // which teams have to sit in it at this team's rule, a bit each
@@ -137,6 +138,7 @@ void ForgetAir(uint32_t player);  // in another body from now on
 // cannot go.
 bool Escorts(const Mission& m, uint32_t player, uint32_t person_index, uint32_t person, const Drop& drop, uint32_t now);  // true when brought and told
 bool GetAway(const Mission& m, uint32_t player, const Vec& from, float radius, uint32_t now);  // true when out
+bool LeavesArea(const Mission& m, int team, Vec& from, float& radius);  // what they have to get away from now
 bool RightCarFor(const Mission& m, uint32_t player, const Thing& place, uint32_t now, bool& may_go);  // places that count only in a certain car
 bool HouseDrop(const Mission& m, int team, Drop& drop);  // planning room or garage as the place to bring things to
 bool HoldCrowd(const Mission& m, uint32_t player, uint32_t now);  // also in a fight; true while they do that
@@ -148,6 +150,7 @@ Vec Landing(const Game& g, const Vec& shore, const Vec& boat);  // where a boat 
 std::vector<Vec> ByWater(const Game& g, const Vec& from, const Vec& to);  // legs over the sea, round the land
 bool GetsDownTo(const Mission& m, uint32_t player, uint32_t boat, uint32_t now);  // from a pier into the water beside a boat
 bool DivesThere(const Mission& m, uint32_t player, uint32_t now);  // over an edge and through the water, to a place of the rule
+const Vec* UpFromTheWater(const Mission& m, uint32_t player);  // for a swimmer: the nearest thing they are after, or none
 bool LeavesTunnel(const Mission& m, uint32_t player, uint32_t now);  // a flooded one, when the job has gone on without them
 bool FollowsBySea(const Mission& m, uint32_t player, uint32_t now);  // swims, own jet ski or boat, off a cliff after the player
 void WearMasks(const Mission& m);  // as the player does, once in a while

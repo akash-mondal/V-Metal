@@ -368,7 +368,12 @@ void Accompany(const Mission& m, uint32_t player, uint32_t now) {
     if (!GunnerAct(m, player, sits, now) && bot.doing == Doing::kFighting) bot.doing = Doing::kNothing;
     return;
   }
-  if (!sits && away > 70 && !(g_you.high && g_match.side[player] != g_match.side[0]) && LostFor(player, away, 90000, now) && HelpAlong(g, player, "after ninety seconds without a way", away)) return;
+  if (!sits && away > 70 && !(g_you.high && g_match.side[player] != g_match.side[0]) && LostFor(player, away, 90000, now)) {
+    // With the player in the air or out at sea only a seat beside them helps.
+    const bool only_way = g_you.vehicle && (Flies(g, g_you.vehicle) || g.Call(kIsThisModelABoat, {g.Call(kGetEntityModel, {g_you.vehicle})}));
+    if (only_way && MayRide(m, g_you.vehicle, g_match.side[player]) && PutAboard(m, player, g_you.vehicle)) return;
+    if (HelpAlong(g, player, "after ninety seconds without a way", away)) return;
+  }
   // Far behind somebody on the ground: after them by car, and out of it only once they are there. Not on foot from
   // kilometres away because the player has got into something, nor out of the car they have only just got into.
   const bool own = InOwnCar(g, player);
@@ -1183,7 +1188,7 @@ void MoreTime(const Mission& m, uint32_t now) {
 // last of them. Four people can count to three together, a player and their bots can't: it waits as long as they are at it,
 // but not for ever. The bots put silencers on for it.
 void KeepsQuiet(const Mission& m, uint32_t now) {
-  constexpr uint32_t kPeople = 1592429 + 34757 + 1, kEach = 268, kBits = 179, kUntilRule = 186, kTimer = 10204 + 2186, kLongest = 25000;
+  constexpr uint32_t kPeople = 1592429 + 34757 + 1, kEach = 268, kBits = 179, kUntilRule = 186, kTimer = 10204 + 2186, kLongest = 45000;
   constexpr uint32_t kGiveComponent = 0x82D57B90, kTakesComponent = 0x82D57ED0, kHasComponent = 0x82D57C80, kSelectedWeapon = 0x82D57A40;
   struct Alarm {
     uint32_t since = 0;
@@ -1493,7 +1498,9 @@ void SparesCars(const Mission& m, uint32_t now) {
     const uint32_t handle = m.Vehicle(v);
     if (!handle || !g.Exists(handle)) { s_spared[v] = 0, s_held[v] = s_rubs[v] = false; continue; }
     const uint32_t driver = g.Call(kGetPedInVehicleSeat, {handle, uint32_t(-1)});
-    const bool empty = !driver && !g.Call(kGetPedInVehicleSeat, {handle, 0});
+    // Somebody of the crew beside the empty wheel, at a gun mostly, does not get it out of there either.
+    const uint32_t beside = driver ? 0 : g.Call(kGetPedInVehicleSeat, {handle, 0});
+    const bool empty = !driver && (!beside || PlayerBehind(g, beside) >= 0);
     // One of the crew who waits at the wheel for the others can't get out of the way (the boat under the bridge).
     const bool waits = driver && PlayerBehind(g, driver) > 0 && AsFloat(g.Call(kGetEntitySpeed, {handle})) < 2.5f && (!Flies(g, handle) || AsFloat(g.Call(kGetHeightAboveGround, {handle})) < 4.0f);
     bool wanted = false;
@@ -1836,7 +1843,7 @@ void ActCoop(const Mission& m, uint32_t player, uint32_t now) {
     if (JumpTo(m, player, down, now)) ForgetJump(player), bot.vehicle = 0, bot.lent = false;
     return;
   }
-  if (!g_errands[player].carries && ClearsSky(m, player, now)) return;
+  if (!g_errands[player].carries && (ComesAboard(m, player, now) || ClearsSky(m, player, now))) return;
   // The rule has changed a moment ago: what they know is still that of the last one.
   if (!ListIsNew(m, team) || !ListIsNew(m, g_match.side[0])) return;
   // Both hands and eyes are on the phone; the others see to whoever shoots.
@@ -1869,6 +1876,7 @@ void ActCoop(const Mission& m, uint32_t player, uint32_t now) {
   // Over a cliff or through the water after the player: before anything they do together with the player.
   const bool own_work = OnErrand(player) ? !Shared(g_errands[player].thing) : team != g_match.side[0] && MayFinish(m, team) && HasErrands(m, team);
   if (on_foot && LeavesTunnel(m, player, now)) return;
+  if (on_foot && LeavesWater(g, player, UpFromTheWater(m, player), now)) return;
   if (on_foot && !own_work && FollowsBySea(m, player, now)) {
     if (g_errands[player].on && !g_errands[player].carries) DropErrand(m, player);
     return;
@@ -1975,7 +1983,7 @@ void CoopEnd(const Game& g) {
   ForgetWheels();
   ForgetHands();
   ForgetAir();
-  ForgetPeople();
+  ForgetPeople(), ForgetShore();
   ForgetJobs();
   ForgetPilots();
   ForgetWorld(g);

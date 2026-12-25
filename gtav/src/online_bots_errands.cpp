@@ -1398,6 +1398,14 @@ Goal GoalFor(const Mission& m, int team) {
   return none;
 }
 
+// Only away from somewhere, and nothing else to do.
+bool LeavesArea(const Mission& m, int team, Vec& from, float& radius) {
+  if (m.TeamDone(team)) return false;
+  for (const Thing& t : g_things[size_t(team)])
+    if (t.what == Class::kPlace && t.kind == kLeave) return from = t.at, radius = t.radius, true;
+  return false;
+}
+
 bool GoalOf(const Mission& m, int team, Vec& at, float& radius) {
   const Goal goal = GoalFor(m, team);
   if (goal) at = goal.at, radius = goal.radius;
@@ -1444,6 +1452,7 @@ bool JumpsAfter(const Mission& m, uint32_t player, Vec& at) {
 }
 
 bool OnErrand(uint32_t player) { return g_errands[player].on && !g_errands[player].carries; }
+uint32_t VehicleOfErrand(uint32_t player) { return g_errands[player].on && g_errands[player].thing.what == Class::kVehicle && g_errands[player].thing.kind != kDestroy ? g_errands[player].thing.which : kNone; }
 
 namespace {
 

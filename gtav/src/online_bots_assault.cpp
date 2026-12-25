@@ -17,6 +17,7 @@ struct Assault {
   bool on = false;
   uint32_t since = 0, waits_since = 0, goes_on_until = 0, saw_at = 0, fewest_at = 0, stormed_at = 0;
   uint32_t closes_since = 0, closed_at = 0;  // on the way to where shooting is worth it
+  uint32_t steps_at = 0;                     // on to a place right before them
   uint32_t off_at = 0, kills = 0;            // when nobody was left for a moment, and how many they had got when it began
   Vec closes_to;
   size_t fewest = 0;
@@ -251,6 +252,10 @@ void HitsFromAfar(const Game& g, uint32_t player, const Foe& foe, uint32_t now) 
   aim.health = std::max(0, health - int(kWound));
 }
 
+bool OneStepsOnto(const Mission& m, uint32_t player, const Thing& t) {
+  return OnErrand(player) && t.what == Class::kPlace && t.kind == kGet && !AllOfThem(m, g_match.side[player], t) && !m.g.Call(kGetVehiclePedIsIn, {g_match.bots[player - 1].ped, 0});
+}
+
 // True while they wait for each other or fight; everything else they are after waits as long.
 bool SeesToGuards(const Mission& m, uint32_t player, uint32_t now) {
   constexpr uint32_t kNoneFalls = 45000, kLongest = 240000, kGoesOn = 40000;
@@ -267,6 +272,14 @@ bool SeesToGuards(const Mission& m, uint32_t player, uint32_t now) {
   }
   if (Distance2D(goal, a.goal) > 40.0f) a = {}, a.goal = goal;
   if (a.goes_on_until && int32_t(a.goes_on_until - now) > 0) return false;
+  // A few steps from a place that only wants one of them there: onto it, whoever shoots, before they turn to the guards.
+  if (const Thing& t = g_errands[player].thing; OneStepsOnto(m, player, t)) {
+    const Vec at = g.Coords(bot.ped);
+    if (Distance2D(at, t.at) < 14.0f && std::fabs(at.z - t.at.z) < 3.0f) {
+      if (!a.steps_at || now - a.steps_at > 40000) a.steps_at = std::max(now, 1u);
+      if (now - a.steps_at < 12000) return false;
+    }
+  }
   if (!FightNear(player, now)) {
     if (a.on) {
       a.on = false, a.off_at = std::max(now, 1u), bot.doing = Doing::kNothing;
