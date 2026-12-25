@@ -9593,6 +9593,13 @@ struct Backend::Impl {
 
   void QueueWriteback(RenderCommandList* list, ResolvedTexture& r, uint32_t address) {
     if (!memory_pipeline || r.width * r.height > kWritebackMaxTexels) return;
+    // A person's portrait (KeepPortrait) stays out of the game's memory. Only the GPU reads it, from `r`, and the game
+    // frees its memory as soon as it is packed: a copy that lands frames later destroyed what was loaded there since (a
+    // texture dictionary, whose broken header then hung the game).
+    if (r.format == RenderFormat::R8G8B8A8_UNORM && r.width == r.height && (r.width == 64 || r.width == 128) && !r.depth_copy && r.layers == 1 && r.mips == 1) {
+      resolve_stamps[address].written_back = true;  // never taken for overwritten, as before
+      return;
+    }
     // GTAV_SKIP_WB="addr,addr" (testing): those resolves are not written back to guest memory.
     static const std::string skip_wb = [] { const char* e = std::getenv("GTAV_SKIP_WB"); return std::string(e ? e : ""); }();
     if (!skip_wb.empty() && skip_wb.find(fmt::format("{:08X}", address)) != std::string::npos) return;

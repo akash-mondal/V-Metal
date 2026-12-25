@@ -64,6 +64,7 @@ uint32_t VehicleOfDrop(const Mission& m, int team);  // when a team brings its t
 
 // The event for the host that something is done, with the points; false when it cannot be sent yet.
 bool Done(const Mission& m, uint32_t player, Reached what, uint32_t which, uint32_t now);
+bool AllOfThem(const Mission& m, int team, const Thing& t);  // a place that wants the whole team, or everybody
 // The same in the name of someone who sits beside them (0 is the player): whoever drives speaks for those they bring.
 bool Report(const Mission& m, uint32_t teller, uint32_t who, Reached what, uint32_t which, uint32_t now);
 bool WantsAll(const Mission& m, uint32_t v);            // a vehicle several have to sit in at once
@@ -100,6 +101,7 @@ bool WheelWaits(const Mission& m, int team);              // does a driver of th
 bool Reach(const Mission& m, uint32_t player, const Vec& to, float within, uint32_t now);
 bool LiftBetween(const Mission& m, const Vec& a, const Vec& b);                     // one is upstairs, the other downstairs
 bool TakesLift(const Mission& m, uint32_t player, const Vec& to, uint32_t now);  // true while they are at it
+void OpenDoors(const Mission& m, uint32_t now);  // those one of them has locked, as soon as nobody is left who could drive off
 bool Board(const Mission& m, uint32_t player, uint32_t vehicle, uint32_t seat, uint32_t now);
 bool Halt(const Game& g, Bot& bot, uint32_t now);
 void GetOut(const Game& g, Bot& bot);
@@ -112,6 +114,7 @@ bool OverGround(const Game& g, const Vec& at);  // is a place up in the air?
 // how near). True when it is done and has been told; walks the last steps, plays the clips, takes as long as a person.
 float HandsReach(const Mission& m, uint32_t object_index);
 bool HandsOn(const Mission& m, uint32_t player, uint32_t object_index, uint32_t object, uint32_t now);
+bool PlayersReader(const Mission& m, uint32_t player, uint32_t object_index);  // one of two card readers, and the player of their team stands at it
 void DropHands(const Mission& m, uint32_t player);  // given up, or fell
 void ForgetHands();
 
@@ -140,9 +143,11 @@ uint32_t UnderFire(const Mission& m, uint32_t player, float reach);  // somebody
 bool HoldPost(const Mission& m, uint32_t player, uint32_t now);  // lookouts, bodyguards, those who only wait
 bool Sails(const Mission& m, uint32_t player, const Vec& to, uint32_t now);  // there with the boat they steer; false when they steer none
 bool BoatHunt(const Mission& m, uint32_t player, uint32_t ped, uint32_t now);  // after somebody who gets away over the water, with a boat of the job's
+Vec Landing(const Game& g, const Vec& shore, const Vec& boat);  // where a boat comes nearest to someone on the shore
 std::vector<Vec> ByWater(const Game& g, const Vec& from, const Vec& to);  // legs over the sea, round the land
 bool GetsDownTo(const Mission& m, uint32_t player, uint32_t boat, uint32_t now);  // from a pier into the water beside a boat
 bool DivesThere(const Mission& m, uint32_t player, uint32_t now);  // over an edge and through the water, to a place of the rule
+bool LeavesTunnel(const Mission& m, uint32_t player, uint32_t now);  // a flooded one, when the job has gone on without them
 bool FollowsBySea(const Mission& m, uint32_t player, uint32_t now);  // swims, own jet ski or boat, off a cliff after the player
 void WearMasks(const Mission& m);  // as the player does, once in a while
 void ForgetPeople();
@@ -150,6 +155,7 @@ void ForgetPeople();
 // Contact missions and other jobs for one side (online_bots_jobs.cpp).
 bool HiddenPlace(const Mission& m, const Thing& t);       // counts, but has no mark
 bool IsTrailer(const Game& g, uint32_t vehicle);
+bool HasHook(uint32_t model);
 uint32_t TrailerOf(const Game& g, uint32_t truck);        // what hangs behind it, or 0
 constexpr float kHitched = 8.4f;                          // from the middle of a trailer to that of the truck before it
 bool HitchUp(const Game& g, uint32_t truck, uint32_t trailer, float within);

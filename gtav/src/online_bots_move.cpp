@@ -69,7 +69,7 @@ namespace {
 
 // Stands against something it cannot drive through: a gate or a barrier of the town that only knows the player
 // is opened for them, as it would be for one. True when there was one.
-bool OpensAhead(const Game& g, Bot& bot, const Vec& at) {
+bool OpensAhead(const Game& g, Bot& bot, const Vec& at, bool hurries) {
   constexpr uint32_t kGetEntityType = 0x82C9B4E8, kVehicle = 2, kObject = 3, kSetStateOfClosestDoor = 0x82CE2F10;
   const float turn = AsFloat(g.Call(kGetEntityHeading, {bot.vehicle})) * 0.0174533f;
   const Vec front{-std::sin(turn), std::cos(turn), 0}, side{front.y, -front.x, 0};
@@ -99,11 +99,11 @@ bool OpensAhead(const Game& g, Bot& bot, const Vec& at) {
     if (crew && (empty || type == kObject)) {
       static std::array<uint32_t, 8> known{};  // what has not opened for one of them does not open for the next one either
       static uint32_t knows = 0;
-      const uint32_t tries = empty || std::find(known.begin(), known.end(), model) != known.end() ? (empty ? 3u : 1u) : 4u;
+      const uint32_t tries = empty || std::find(known.begin(), known.end(), model) != known.end() ? (empty && !hurries ? 3u : 1u) : 4u;
       if (block.thing != thing) block = {thing};
       if (++block.times == tries && !empty && tries > 1) known[knows++ % known.size()] = model;
       if (block.times == tries) REXLOG_INFO("[online] {} HELPED past {} {:08X} that blocks the way", bot.name, empty ? "an empty car" : "a thing", model);
-      if (block.times >= tries) g.Call(kSetEntityNoCollisionEntity, {bot.vehicle, thing, 1}), g.Call(kSetEntityNoCollisionEntity, {thing, bot.vehicle, 1});
+      if (block.times >= tries) g.Call(kSetEntityNoCollisionEntity, {bot.vehicle, thing, 0}), g.Call(kSetEntityNoCollisionEntity, {thing, bot.vehicle, 0});  // for good: until they are apart is over at once, they do not touch yet
     }
     if (type != kObject) continue;
     const Vec door = g.Coords(thing);
@@ -119,10 +119,11 @@ void ForGates(const Game& g, Bot& bot, const Vec& to, uint32_t now) {
   static std::array<uint32_t, kMaxPlayers> s_probed{};
   uint32_t& probed = s_probed[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
   const Vec at = g.Coords(bot.vehicle);
-  if (now - probed < 900 || g_match.mode == Mode::kRace || Distance2D(at, to) < 12.0f || bot.doing != Doing::kElsewhere || now - bot.tasked_at < 1500) return;
-  if (AsFloat(g.Call(kGetEntitySpeed, {bot.vehicle})) > 1.2f) return;
+  const bool hurries = int32_t(bot.hurries_until - now) > 0;  // no time to try it three times at a road block
+  if (now - probed < (hurries ? 300 : 900) || g_match.mode == Mode::kRace || Distance2D(at, to) < 12.0f || bot.doing != Doing::kElsewhere || now - bot.tasked_at < 1500) return;
+  if (AsFloat(g.Call(kGetEntitySpeed, {bot.vehicle})) > (hurries ? 3.0f : 1.2f)) return;
   probed = now;
-  OpensAhead(g, bot, at);
+  OpensAhead(g, bot, at, hurries);
 }
 
 namespace {
@@ -421,7 +422,8 @@ bool TakesFarLadder(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint3
 // at the nearest place to stand, in the time it takes to climb.
 bool GetsUpThere(const Game& g, const Bot& bot, const Vec& at, const Vec& to, uint32_t now) {
   constexpr float kUnseen = 130.0f, kStep = 7.0f;
-  if (Distance(at, g_match.viewer) < kUnseen || g.OnScreen(at, 1.5f)) return false;
+  const bool down = at.z - to.z > 6.0f;  // from a roof they came down on: over its edge as soon as nobody looks
+  if (Distance(at, g_match.viewer) < (down ? 12.0f : kUnseen) || g.OnScreen(at, 1.5f)) return false;
   const float away = Distance2D(at, to);
   for (float d = 0; d <= away; d += kStep) {
     Vec near = at + (to - at) * (d / std::max(1.0f, away)), end;
@@ -436,7 +438,7 @@ bool GetsUpThere(const Game& g, const Bot& bot, const Vec& at, const Vec& to, ui
     const float seconds = std::fabs(end.z - at.z) / 1.3f + Distance2D(end, at) / 2.5f;
     g_far_ladders[size_t(&bot - g_match.bots.data()) % kMaxPlayers] = {at, end, now, std::max(1u, now + 1500 + uint32_t(std::min(50.0f, seconds) * 1000.0f))};
     g.Call(kTaskStandStill, {bot.ped, kNone});
-    REXLOG_WARN("[online] {} HELPED: climbs unseen to {:.0f} {:.0f} {:.0f}, {:.0f} m off, the game knows no way there", bot.name, end.x, end.y, end.z, Distance(end, at));
+    REXLOG_WARN("[online] {} HELPED: climbs unseen {} {:.0f} {:.0f} {:.0f}, {:.0f} m off, the game knows no way there", bot.name, down ? "down to" : "to", end.x, end.y, end.z, Distance(end, at));
     return true;
   }
   return false;
@@ -497,7 +499,7 @@ bool WalksIntoBase(const Game& g, Bot& bot, uint32_t now) {
 }
 
 // Between a crate and a wall, where no way the game knows begins: out to the side that is open. True while they are at that.
-bool Squeezes(const Game& g, Bot& bot, const Vec& at, uint32_t now) {
+bool Squeezes(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t now) {
   constexpr uint32_t kStands = 6000, kTakes = 2500, kSolid = 1 | 2 | 16;
   constexpr int kTurns = 16;
   struct Wedge {
@@ -510,6 +512,12 @@ bool Squeezes(const Game& g, Bot& bot, const Vec& at, uint32_t now) {
   if (now - w.seen > 8000 || Distance2D(at, w.at) > 1.6f) w = {at, now};  // some look at their way every few seconds only
   w.seen = now;
   if (now - w.since < kStands || g.Call(kGetVehiclePedIsIn, {bot.ped, 0})) return false;
+  if (std::fabs(to.z - at.z) > 6.0f && Distance2D(at, to) < 60.0f && TakesFarLadder(g, bot, at, to, now)) return w = {}, true;
+  // Two at the head of the same ladder keep each other from it: one makes room for long enough, the other goes.
+  const Bot *me = &bot, *mate = nullptr;
+  for (const Bot& other : g_match.bots)
+    if (&other != me && other.ped && !g.Dead(other.ped) && Distance(g.Coords(other.ped), at) < 2.2f) mate = &other;
+  if (mate && me < mate) return w.since = now, false;
   Vec best;
   int which = 0;
   float most = 1.2f;
@@ -521,6 +529,7 @@ bool Squeezes(const Game& g, Bot& bot, const Vec& at, uint32_t now) {
     for (const float far : {1.5f, 3.0f, 5.0f}) {
       const Vec to = at + way * far;
       if (!LineFree(g, at + Vec{0, 0, -0.4f}, to + Vec{0, 0, -0.4f}, bot.ped, 7, kSolid) || !LineFree(g, at + Vec{0, 0, 0.4f}, to + Vec{0, 0, 0.4f}, bot.ped, 7, kSolid)) break;
+      if (!g.Call(kGetGroundZ, {F(to.x), F(to.y), F(at.z + 0.5f), g.Scratch()}) || std::fabs(AsFloat(rd(g.base, g.Scratch())) + 1.0f - at.z) > 1.0f + 0.3f * far) break;  // over an edge
       open = far;
     }
     if (open > most) most = open, best = at + way * open, which = i;
@@ -529,7 +538,7 @@ bool Squeezes(const Game& g, Bot& bot, const Vec& at, uint32_t now) {
   if (most <= 1.2f) return w.tried = 0, false;
   w.tried |= 1u << which;
   g.Call(kTaskGoStraightToCoord, {bot.ped, F(best.x), F(best.y), F(best.z), F(1.5f), kNone, F(40000.0f), F(0.4f)});
-  w.until = std::max(now + kTakes, 1u), bot.doing = Doing::kGoing, bot.tasked_at = now;
+  w.until = std::max(now + (mate ? 9000 : kTakes), 1u), bot.doing = Doing::kGoing, bot.tasked_at = now;
   REXLOG_INFO("[online] {} stands wedged at {:.0f} {:.0f} and steps out {:.1f} m", bot.name, at.x, at.y, most);
   return true;
 }
@@ -616,7 +625,7 @@ void WalkTo(const Game& g, Bot& bot, const Vec& to, uint32_t now) {
       bot.detour = 1, helped.times++;
     }
   }
-  if (Squeezes(g, bot, at, now)) return;
+  if (Squeezes(g, bot, at, to, now)) return;
   // The whole way first, over roofs and round walls, as long as the game finds one; it does not get
   // nearer all the time. Left alone while they are on it.
   struct Whole {

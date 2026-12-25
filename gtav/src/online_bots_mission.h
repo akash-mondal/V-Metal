@@ -179,6 +179,35 @@ void LeaveGround(uint32_t player);
 bool InTheWay(const Game& g, uint32_t vehicle);  // does a car or another plane stand right before the nose?
 bool ClearsTheWay(const Mission& m, uint32_t player, uint32_t plane, uint32_t now);  // before they get in; true while they are at it
 void PilotFrame(const Mission& m);  // once a frame
+bool OverWater(const Game& g, const Vec& at);
+// Is the job lost with this vehicle, for any of the teams, as it stands now?
+inline bool MustLast(const Mission& m, uint32_t vehicle) {
+  constexpr uint32_t kCritical = 11320;
+  for (uint32_t v = 0; vehicle && v < 32; v++)
+    if (m.Vehicle(v) == vehicle)
+      for (int t = 0; t < m.Teams(); t++)
+        if (m.Get(kCritical + uint32_t(t)) >> v & 1) return true;
+  return false;
+}
+// Is the job lost with this one of its own people, for any of the teams, as it stands now?
+inline bool MustLive(const Mission& m, uint32_t person) {
+  constexpr uint32_t kCritical = 1592429 + 21250 + 1, kPeople = 1592429 + 34757 + 1, kEach = 268, kUntilRule = 252;
+  if (person >= 60 || person >= m.g.Global(kPeople - 1)) return false;
+  for (int t = 0; t < m.Teams(); t++) {
+    if (!(m.g.Global(kCritical + 3 * uint32_t(t) + 1 + person / 32) >> (person % 32) & 1)) continue;
+    const int32_t from = int32_t(m.g.Global(kPeople + kEach * person + kUntilRule + uint32_t(t)));
+    if (from < 0 || int32_t(m.Rule(t)) == from) return true;
+  }
+  return false;
+}
+// The same for one of them who is known by his handle.
+inline bool MustLive(const Mission& m, uint32_t ped, uint32_t first) {
+  constexpr uint32_t kNets = 13923;
+  for (uint32_t p = first; ped && p < 60; p++)
+    if (m.Get(kNets + p) && m.Thing(m.Get(kNets + p)) == ped) return MustLive(m, p);
+  return false;
+}
+void HookWaits(const Mission& m, uint32_t now);  // the job's own pilot, for the car that has to come under his hook
 bool PatchNear(const Game& g, uint32_t vehicle, const Vec& near, const Vec& from, Vec& out);  // where a helicopter can come down
 bool JumpTo(const Mission& m, uint32_t player, const Vec& to, uint32_t now);  // true when they stand
 bool PersonJumps(const Game& g, uint32_t ped, const Vec& to, uint32_t now);  // the same for one of the job's people

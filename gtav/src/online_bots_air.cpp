@@ -202,6 +202,7 @@ struct Foe {
   uint32_t teams = 0;  // whose job it is to bring them down, a bit each
   Vec at, speed;
   uint32_t beside = 0;  // the one of the crew's aircraft that it goes through and does not run into
+  uint32_t wrecked_at = 0;
 };
 struct {
   uint32_t looked_at = 0;
@@ -233,7 +234,16 @@ void LookUp(const Mission& m, uint32_t now) {
     Foe foe{pilot, craft, teams, g.Coords(craft), {}};
     for (const Foe& f : before) {
       if (f.craft == craft && seconds > 0.05f && seconds < 1.5f) foe.speed = (foe.at - f.at) * (1.0f / seconds);
-      if (f.craft == craft) foe.beside = f.beside;
+      if (f.craft == craft) foe.beside = f.beside, foe.wrecked_at = f.wrecked_at;
+    }
+    // Shot to pieces it goes down. The game lets it fly on with the engine it has left, and nobody else may come near it again.
+    constexpr uint32_t kSetVehicleEngineHealth = 0x82D50A58, kLongest = 8000;
+    if (int(g.Call(kGetEntityHealth, {craft})) > 0) foe.wrecked_at = 0;
+    else if (!foe.wrecked_at) foe.wrecked_at = std::max(now, 1u);
+    else if (now - foe.wrecked_at > kLongest) {
+      g.Call(kSetVehicleEngineHealth, {craft, F(-1.0f)});
+      REXLOG_INFO("[online] an enemy aircraft goes down, it had nothing left for {} s", (now - foe.wrecked_at) / 1000);
+      return;
     }
     // Those who fly for the job come straight at what they are after and turn too late.
     uint32_t mate = 0;
@@ -1025,7 +1035,7 @@ bool Pilots(const Mission& m, uint32_t player, uint32_t vehicle, uint32_t now) {
 
   // Up there.
   if (const Foe* foe = ChooseFoe(m, player, delivers)) {
-    if ((delivers || !guns) && aloft && Distance(foe->at, here) < 1200.0f) ThrowsOff(g);
+    if (aloft && (MustLast(m, vehicle) ? Distance(foe->at, here) < 4000.0f : (delivers || !guns) && Distance(foe->at, here) < 1200.0f)) ThrowsOff(g);  // one missile, and the job is lost
     const bool ours = foe->teams >> team & 1;
     if (guns) {
       if (Rises(g, player, now)) return true;

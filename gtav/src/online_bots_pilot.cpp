@@ -766,12 +766,15 @@ void LeaveGround(uint32_t player) { g_pilots[player] = {}; }
 void SinksOnto(const Game& g, const Bot& bot, Pilot& p, uint32_t now) {
   if (!g.Exists(p.vehicle) || !bot.ped || !SomeoneAt(g, p.vehicle, bot.ped) || g.Call(kIsThisModelAPlane, {bot.vehicle_model})) return;
   const Vec at = g.Coords(p.vehicle), left = p.goal - at;
-  if (Distance2D(at, p.goal) > 9.0f) return void(p.over_since = 0);
+  if (Distance2D(at, p.goal) > 24.0f) return void(p.over_since = 0);  // it may hang a dozen metres beside the place for minutes
   if (!p.over_since) p.over_since = std::max(now, 1u);
   const float height = AsFloat(g.Call(kGetHeightAboveGround, {p.vehicle}));
   if (now - p.over_since < 7000 || height < 2.9f) return;
-  const auto aside = [](float v) { return F(std::clamp(0.4f * v, -1.5f, 1.5f)); };
-  g.Call(kSetEntityVelocity, {p.vehicle, aside(left.x), aside(left.y), F(-std::clamp(0.3f * height, 0.9f, 4.5f))});
+  const float most = height > 12.0f ? 3.0f : 1.5f;
+  const auto aside = [most](float v) { return F(std::clamp(0.4f * v, -most, most)); };
+  const bool beside = Distance2D(at, p.goal) > 9.0f && height < 15.0f;  // first over it, then the last bit down
+  const float sinks = beside ? 0.0f : -std::clamp(0.3f * height, 0.9f, 4.5f);
+  g.Call(kSetEntityVelocity, {p.vehicle, aside(left.x), aside(left.y), F(sinks)});
 }
 
 // The game's own landing loses jets: ten metres over the runway they open the throttle and are off again, for ever. Those,
@@ -847,6 +850,11 @@ void PilotFrame(const Mission& m) {
   }
 }
 
+bool OverWater(const Game& g, const Vec& at) {
+  float surface;
+  return Wet(g, at, surface);
+}
+
 // A clear patch next to someone, for a helicopter to come down on: level under its skids, and nothing its rotor could
 // strike. Where there is no such place, one that is only free right under it.
 bool PatchNear(const Game& g, uint32_t vehicle, const Vec& near, const Vec& from, Vec& out) {
@@ -881,6 +889,10 @@ bool PatchNear(const Game& g, uint32_t vehicle, const Vec& near, const Vec& from
       const float cost = Distance2D(at, from);
       if (!level || cost >= best) continue;
       bool wide = true;
+      for (int k = 0; k < 4 && wide; k++) {  // a beach slopes, and what stands there slides into the sea
+        const float side = k % 2 ? -11.0f : 11.0f;
+        wide = !OverWater(g, at + Vec{k < 2 ? side : 0, k < 2 ? 0 : side, 0});
+      }
       for (int k = 0; k < 10 && wide; k++) {
         const Vec tip = at + Vec{std::cos(0.62832f * float(k)) * reach, std::sin(0.62832f * float(k)) * reach, 0};
         wide = free(Vec{tip.x, tip.y, at.z + 45.0f}, Vec{tip.x, tip.y, at.z + 2.4f}) && free(Vec{at.x, at.y, at.z + 2.6f}, Vec{tip.x, tip.y, at.z + 2.6f}) &&
@@ -957,6 +969,16 @@ bool ComesDown(const Game& g, uint32_t ped, const std::string& name, Jumper& j, 
       g.Call(kClearPedTasksImmediately, {ped});
       j.state_at = now;
       return false;
+    }
+    // It opens by itself as soon as they are out. When it does not, they pull it before the ground does.
+    constexpr uint32_t kForceOpen = 0x82D0CB78, kStillClosed = 0;
+    if (j.state == kStillClosed && up > 25.0f && now - j.state_at > 1500 && now - j.again > 700) {
+      const uint32_t closed = now - j.state_at;
+      j.again = now;
+      REXLOG_INFO("[online] {}'s parachute is still closed, {:.0f} m up", name, up);
+      g.Call(kGiveWeaponToPed, {ped, 0xFBAB5776, 1, 0, 0});
+      if (closed > 3500 && closed < 5000) g.Call(kTaskParachute, {ped, 1, 1}), g.Call(kForceAiUpdate, {ped, 1, 1});
+      else g.Call(kForceOpen, {ped});
     }
     const bool without = int(g.Call(kGetParachuteState, {ped})) < 0, down = without && up < 4.0f;
     // Another order, or a fright, has taken the parachute's place: again, while there is room to open it.

@@ -22,9 +22,8 @@ enum : uint32_t {
   kIsPedInGroup = 0x82D0DEA8,
   kRemovePedDefensiveArea = 0x82D0F628,
   kIsPedFacingPed = 0x82D0C120,
-  kIsPedSwimming = 0x82D0E350,
-  kIsPedSwimmingUnderWater = 0x82D0E390,
   kSetEnableScuba = 0x82D0E550,
+  kSetEntityVelocity = 0x82C9C2A0,
   kSetPedMaxTimeUnderwater = 0x82D0E128,
   kSetPedDiesInWater = 0x82D0C960,
   kGetPedParachuteState = 0x82D0CD48,
@@ -47,7 +46,6 @@ uint32_t SitsIn(const Game& g, uint32_t ped) { return g.Call(kGetVehiclePedIsIn,
 bool In(const Game& g, uint32_t ped, uint32_t vehicle) { return g.Call(kIsPedInVehicle, {ped, vehicle, 0}) != 0; }
 float Height(const Game& g, uint32_t entity) { return AsFloat(g.Call(kGetHeightAboveGround, {entity})); }
 float Speed(const Game& g, uint32_t entity) { return AsFloat(g.Call(kGetEntitySpeed, {entity})); }
-bool Swims(const Game& g, uint32_t ped) { return g.Call(kIsPedSwimming, {ped}) || g.Call(kIsPedSwimmingUnderWater, {ped}); }
 
 // The surface of the water at a place; false where there is none, or it lies below the ground.
 bool WaterAt(const Game& g, const Vec& at, float& surface) {
@@ -114,7 +112,8 @@ struct {
   Vec from, way;
   uint32_t at = 0;
   std::array<bool, kMaxPlayers> followed{};
-  std::array<uint32_t, kMaxPlayers> runs_at{};
+  std::array<uint32_t, kMaxPlayers> runs_at{}, goes_at{};
+  std::array<bool, kMaxPlayers> vain{};  // found no way to that edge: any other one will do
 } g_leap;
 
 void LeaveTrail(const Game& g) {
@@ -142,6 +141,8 @@ void WatchLeap(const Game& g, uint32_t now) {
   const float height = Height(g, g_you.ped), away = Distance2D(g_you.stood, g_you.at);
   if (height < 12.0f || int(g.Call(kGetPedParachuteState, {g_you.ped})) < 0 || away > 120.0f || away < 1.0f || g_you.stood.z - g_you.at.z > 90.0f) return;
   if (g_leap.at && now - g_leap.at < 60000) return;
+  // Not from below the ground, where someone ends for a moment whom the world has not been loaded for yet.
+  if (g_you.stood.z < 0.0f || (g.Call(kGetGroundZ, {F(g_you.stood.x), F(g_you.stood.y), F(g_you.stood.z + 3.0f), g.Scratch()}) == 0)) return;
   const Vec d = g_you.at - g_you.stood;
   g_leap = {};
   g_leap.from = g_you.stood, g_leap.way = Vec{d.x / away, d.y / away, 0}, g_leap.at = now;
@@ -899,7 +900,7 @@ void LeadsLeap(const Mission& m, uint32_t player, uint32_t now) {
   static std::array<uint32_t, kMaxPlayers> looked{}, there_since{}, asked{};
   const Game& g = m.g;
   Bot& bot = g_match.bots[player - 1];
-  if ((g_leap.at && now - g_leap.at < 600000) || (looked[player] && now - looked[player] < 5000)) return;
+  if ((g_leap.at && now - g_leap.at < 600000 && !g_leap.vain[player]) || (looked[player] && now - looked[player] < 5000)) return;
   if (const uint32_t in = SitsIn(g, bot.ped); in && Flies(g, in)) return;
   Vec to;
   const Vec at = g.Coords(bot.ped);
@@ -966,6 +967,12 @@ bool LeapsAfter(const Mission& m, uint32_t player, bool along, uint32_t now) {
   if (Distance2D(at, g_leap.from) > 12.0f) {
     if (in && !AtTheControls(g, bot, in)) return false;  // is taken along
     if (in) AtTheWheelOf(g, bot, in);
+    if (!g_leap.goes_at[player]) g_leap.goes_at[player] = std::max(now, 1u);
+    if (!in && now - g_leap.goes_at[player] > 24000 && bot.no_way_at && now - bot.no_way_at < 20000 && Distance(bot.no_way_to, g_leap.from) < 4.0f) {
+      g_leap.followed[player] = g_leap.vain[player] = true;
+      REXLOG_INFO("[online] {} finds no way to that edge, {:.0f} m from it, and looks for another", bot.name, Distance(at, g_leap.from));
+      return false;
+    }
     g.Call(kRemovePedFromGroup, {bot.ped});
     GoTo(m, player, g_leap.from, now);
     return true;
@@ -995,6 +1002,17 @@ bool LeapsAfter(const Mission& m, uint32_t player, bool along, uint32_t now) {
     else GoStraight(g, bot, g_leap.from + g_leap.way * 22.0f, 3.0f, now);
   }
   return true;
+}
+
+// The player leads through the water only while they are nearer to where the job goes on. Someone who swims after a bot
+// is not followed in turn: the two would go round each other for ever.
+bool PlayerSwimsAhead(const Mission& m, uint32_t player) {
+  constexpr float kAhead = 8.0f;
+  const Vec at = m.g.Coords(g_match.bots[player - 1].ped);
+  const Thing* goal = nullptr;
+  for (const Thing& t : g_things[size_t(g_match.side[player])])
+    if (t.what == Class::kPlace && (t.kind == kGet || t.kind == kHold) && (!goal || Distance(t.at, at) < Distance(goal->at, at))) goal = &t;
+  return !goal || Distance(g_you.at, goal->at) + kAhead < Distance(at, goal->at);
 }
 
 // Along the way the player has swum, each a little behind the other.
@@ -1041,7 +1059,7 @@ bool SwimsAfter(const Mission& m, uint32_t player, uint32_t now) {
     return true;
   }
   const Vec& to = g_trail.way[std::min(next, last)];
-  if (now - g_trail.on_at[player] > 30000) {
+  if (next < last && now - g_trail.on_at[player] > 30000) {
     g.Call(kSetEntityCoordsNoOffset, {bot.ped, F(to.x), F(to.y), F(to.z), 0, 0, 0});
     g_trail.on_at[player] = now, bot.doing = Doing::kNothing;
     REXLOG_WARN("[online] {} HELPED along the way through the water, {} of {}", bot.name, next, last);
@@ -1064,18 +1082,24 @@ struct Search {
   std::vector<std::pair<float, int>> open;  // a heap, the least first
   std::unordered_set<uint64_t> seen;
   std::vector<Vec> way, been;
+  std::vector<std::pair<Vec, Vec>> shut;  // from here to there a body does not get through, whatever the lines say
+  Vec stood{};
   size_t next = 0;
   float step = 3.0f;  // smaller ones where these find no way: doors, narrow tunnels
-  uint32_t since = 0, on_at = 0, said_at = 0;
+  bool known = false;  // the game knows of water around the start: the way keeps to that
+  uint32_t since = 0, on_at = 0, said_at = 0, moved_at = 0;
 };
 std::array<Search, kMaxPlayers> g_searches;
 
 constexpr Vec kOffTheGround{0, 0, 1.0f};  // places lie on the bottom, where a probe would end in it
 
 bool OpenWater(const Game& g, const Vec& from, const Vec& to, uint32_t ignore) {
-  for (const float up : {-0.4f, 0.5f}) {
+  // As wide and as high as a body: a single line slips between bars.
+  const float flat = Distance2D(from, to);
+  const Vec side = flat > 0.1f ? Vec{(from.y - to.y) / flat * 0.35f, (to.x - from.x) / flat * 0.35f, 0} : Vec{0.35f, 0, 0};
+  for (const Vec& off : {Vec{0, 0, -0.4f}, Vec{0, 0, 0.5f}, side, side * -1.0f}) {
     const uint32_t test = g.Call(0x82D14B88 /* START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE */,
-                                 {F(from.x), F(from.y), F(from.z + up), F(to.x), F(to.y), F(to.z + up), 1 | 16 /* the map, objects */, ignore, 7});
+                                 {F(from.x + off.x), F(from.y + off.y), F(from.z + off.z), F(to.x + off.x), F(to.y + off.y), F(to.z + off.z), 1 | 16 /* the map, objects */, ignore, 7});
     const uint32_t answer = g.Scratch();
     wr(g.base, answer, 0);
     g.Call(0x82D14D50 /* GET_SHAPE_TEST_RESULT */, {test, answer, answer + 16, answer + 32, answer + 48});
@@ -1084,15 +1108,28 @@ bool OpenWater(const Game& g, const Vec& from, const Vec& to, uint32_t ignore) {
   return true;
 }
 
-void SearchFrom(Search& s, const Vec& at) {
+// Does the game itself have water there? Under land, too: a flooded tunnel is on its map, the dry foot of a shaft is not.
+bool KnownWater(const Game& g, const Vec& at) {
+  return g.Call(kGetWaterHeight, {F(at.x), F(at.y), F(std::max(at.z, 0.0f) + 20.0f), g.Scratch()}) && AsFloat(rd(g.base, g.Scratch())) > at.z;
+}
+
+bool KnownWaterNear(const Game& g, const Vec& at) {
+  bool known = KnownWater(g, at);
+  for (int i = 0; i < 16 && !known; i++) known = KnownWater(g, at + Vec{0, i < 8 ? 9.0f : 18.0f, 0}.Turned(0.7854f * float(i)));
+  return known;
+}
+
+void SearchFrom(const Game& g, Search& s, const Vec& at) {
   s.start = at, s.cells = {Cell{at}}, s.open = {{0.0f, 0}}, s.seen = {0}, s.way.clear(), s.next = 0;
+  s.known = KnownWaterNear(g, at);
 }
 
 void WayTo(Search& s, int cell, uint32_t now) {
   for (int c = cell; c >= 0; c = s.cells[size_t(c)].from) s.way.push_back(s.cells[size_t(c)].at);
   std::reverse(s.way.begin(), s.way.end());
-  for (size_t i = 0; i < s.way.size(); i += 3) s.been.push_back(s.way[i]);
-  s.next = 0, s.on_at = now;
+  s.next = 0, s.on_at = s.moved_at = now;
+  if (Testing())
+    for (size_t i = 0; i < std::min<size_t>(s.way.size(), 40); i += 4) REXLOG_INFO("[online]   way {}: {:.1f} {:.1f} {:.1f}", i, s.way[i].x, s.way[i].y, s.way[i].z);
 }
 
 // A few steps of the search each frame. True when there is a way.
@@ -1100,7 +1137,7 @@ bool FeelsOut(const Game& g, const Bot& bot, Search& s, float surface, float rad
   constexpr float kPiece = 42.0f;
   const float step = s.step;
   const auto later = std::greater<std::pair<float, int>>();
-  for (int steps = 0; steps < 5 && !s.open.empty(); steps++) {
+  for (int steps = 0; steps < 3 && !s.open.empty(); steps++) {
     std::pop_heap(s.open.begin(), s.open.end(), later);
     const int number = s.open.back().second;
     s.open.pop_back();
@@ -1131,9 +1168,11 @@ bool FeelsOut(const Game& g, const Bot& bot, Search& s, float surface, float rad
           const uint64_t key = part(to.x - s.start.x) << 32 | part(to.y - s.start.y) << 16 | part(to.z - s.start.z);
           if (s.seen.count(key) || !OpenWater(g, cell.at, to, bot.ped)) continue;
           s.seen.insert(key);
-          float cost = cell.cost + Distance(cell.at, to);
-          for (const Vec& b : s.been)
-            if (Distance(b, to) < 4.0f) cost += 6.0f;
+          float cost = cell.cost + Distance(cell.at, to) * (s.known && !KnownWater(g, to) ? 4.0f : 1.0f);
+          // Once, however often they came by: or a way they were called back from twice looks worse than none.
+          if (std::any_of(s.been.begin(), s.been.end(), [&](const Vec& b) { return Distance(b, to) < 4.0f; })) cost += 6.0f;
+          for (const auto& [here, there] : s.shut)
+            if (Distance(here, cell.at) < 1.6f && Distance(there, to) < step * 0.6f) cost += 18.0f;
           s.cells.push_back({to, cost, number});
           s.open.push_back({cost + 1.3f * Distance(to, s.goal), int(s.cells.size()) - 1});
           std::push_heap(s.open.begin(), s.open.end(), later);
@@ -1212,7 +1251,14 @@ bool IntoShaft(const Mission& m, uint32_t player, const Vec& goal, uint32_t now)
   return true;
 }
 
-bool Dives(const Mission& m, uint32_t player, uint32_t now) {
+bool UnderLand(const Game& g, const Vec& at) {
+  return at.z < 0.0f && g.Call(kGetGroundZ, {F(at.x), F(at.y), F(300.0f), g.Scratch()}) && AsFloat(rd(g.base, g.Scratch())) > 3.0f;
+}
+
+// Where the last of them who swam under land was going: the way out for whoever is still down there when the job has gone on.
+Thing g_way_out{};
+
+bool Dives(const Mission& m, uint32_t player, uint32_t now, const Thing* instead = nullptr) {
   const Game& g = m.g;
   Bot& bot = g_match.bots[player - 1];
   Search& s = g_searches[player];
@@ -1227,13 +1273,24 @@ bool Dives(const Mission& m, uint32_t player, uint32_t now) {
       if (t.what == Class::kPlace && (t.kind == kGet || t.kind == kHold) && (again || !(been >> (t.which % 32) & 1)) && (!goal || Distance(t.at, at) < Distance(goal->at, at))) goal = &t;
     if (goal) break;
   }
+  if (!goal) goal = instead;
   // The job looks at one place after the other: they stay until it has seen them there.
   constexpr uint32_t kStays = 6000;
   static std::array<uint32_t, kMaxPlayers> s_there{};
-  if (!goal || goal->at.z > -1.0f || Distance(at, goal->at) > std::max(2.5f, goal->radius * 0.7f)) s_there[player] = 0;
-  else if (!s_there[player]) s_there[player] = std::max(now, 1u);
+  // Water carries them about: only who has really gone away begins to count again.
+  const float off = goal ? Distance(at, goal->at) : 0.0f, close = goal ? std::max(2.5f, goal->radius * 0.7f) : 0.0f;
+  if (!goal || goal->at.z > -1.0f || off > close + 4.0f) s_there[player] = 0;
+  else if (!s_there[player]) s_there[player] = off > close ? 0 : std::max(now, 1u);
   else if (now - s_there[player] > kStays) been |= 1u << (goal->which % 32);
   const bool wet = Swims(g, bot.ped);
+  if (wet && s_there[player] && off < close && !(been >> (goal->which % 32) & 1)) {  // no other errand calls them away meanwhile
+    if (bot.doing != Doing::kNothing) g.Call(kClearPedTasks, {bot.ped}), bot.doing = Doing::kNothing;
+    s = {};
+    // It counts as the player's part while they are the nearest to it; but whoever is there first has done it.
+    const int team = g_match.side[player];
+    if (now - s_there[player] > 1500 && off < goal->radius && goal->kind == kGet && !AllOfThem(m, team, *goal) && Done(m, player, kPlace, goal->which, now)) been |= 1u << (goal->which % 32);
+    return true;
+  }
   // Not WaterAt: a tunnel has ground above it. Where the game knows of no water, the sea counts.
   float surface = 0;
   const bool known = goal && g.Call(kGetWaterHeight, {F(goal->at.x), F(goal->at.y), F(std::max(goal->at.z, 0.0f) + 20.0f), g.Scratch()});
@@ -1251,7 +1308,9 @@ bool Dives(const Mission& m, uint32_t player, uint32_t now) {
     ForTheWater(g, bot);
     if (IntoShaft(m, player, goal->at, now)) return true;
   }
-  if (!goal || (!wet && !edge) || on_deck || Distance(at, goal->at) < std::max(1.5f, goal->radius * 0.5f)) {
+  // At the foot of a flooded shaft, below the sea and not in it: on foot to where the water begins.
+  const bool foot = goal && !wet && !edge && at.z < -3.0f && !SitsIn(g, bot.ped) && Distance(at, goal->at) > 25.0f && (s.on || KnownWaterNear(g, at));
+  if (!goal || (!wet && !edge && !foot) || on_deck || Distance(at, goal->at) < std::max(1.5f, goal->radius * 0.5f)) {
     s = {};
     return false;
   }
@@ -1259,19 +1318,20 @@ bool Dives(const Mission& m, uint32_t player, uint32_t now) {
     s = {}, s.on = true, s.goal = goal->at, s.since = s.said_at = now;
     ForTheWater(g, bot);
     bot.doing = Doing::kNothing;
+    if (goal->at.z > -3.0f && UnderLand(g, at)) g_way_out = *goal;
     REXLOG_INFO("[online] {} looks for a way through the water to place {}, {:.0f} m", bot.name, goal->which, Distance(at, goal->at));
   }
   if (now - s.said_at > 60000) {
     s.said_at = now;
     REXLOG_WARN("[online] {} has been in the water for {} s, at {:.0f} {:.0f} {:.0f}, {:.0f} m from place {}", bot.name, (now - s.since) / 1000, at.x, at.y, at.z, Distance(at, goal->at), goal->which);
   }
-  if (!wet) {  // in from the edge
+  if (!wet && !foot) {  // in from the edge
     if (bot.doing != Doing::kElsewhere || now - bot.tasked_at > 4000) GoStraight(g, bot, goal->at, 2.0f, now);
     return true;
   }
   surface = above;
   if (s.way.empty()) {
-    if (s.cells.empty()) SearchFrom(s, at);
+    if (s.cells.empty()) SearchFrom(g, s, at);
     if (FeelsOut(g, bot, s, surface, goal->radius, now)) {
       REXLOG_INFO("[online] {} has a way through the water, {} steps after {} looks", bot.name, s.way.size(), s.cells.size());
     } else if (s.open.empty() && s.step > 1.1f) {
@@ -1281,24 +1341,48 @@ bool Dives(const Mission& m, uint32_t player, uint32_t now) {
       // Shut in, or a wall that was not there before: from the beginning, with what is known by then.
       if (now - bot.tasked_at > 5000) {
         REXLOG_WARN("[online] SKIPPED: {} finds no way on in the water at {:.0f} {:.0f} {:.0f}", bot.name, at.x, at.y, at.z);
-        s.cells.clear(), s.been.clear(), s.step = 3.0f;
+        s.cells.clear(), s.been.clear(), s.shut.clear(), s.step = 3.0f;
         bot.tasked_at = now;
       }
     }
     return true;
   }
   bool on = false;
-  while (s.next < s.way.size() && Distance(at, s.way[s.next]) < std::clamp(s.step * 0.9f, 1.2f, 2.3f)) s.next++, on = true;
+  const auto passed = [&](const Vec& to) { return (foot ? std::fabs(at.z - to.z) < 5.0f ? Distance2D(at, to) : 1e9f : Distance(at, to)) < std::clamp(s.step * 0.9f, 1.2f, 2.3f); };
+  // They cut corners: whichever of the next few they come by, those before it are done.
+  for (size_t i = s.next; i < std::min(s.next + (wet ? 5 : 1), s.way.size()); i++) {
+    if (!passed(s.way[i])) continue;
+    for (; s.next <= i; s.next++)
+      if (s.next % 3 == 0) s.been.push_back(s.way[s.next]);
+    on = true;
+  }
   if (on) s.on_at = now;
-  if (s.next >= s.way.size() || now - s.on_at > 12000) {
-    if (s.next < s.way.size())  // does not get through there
-      for (int i = 0; i < 4; i++) s.been.push_back(s.way[s.next]);
+  if (on || Distance(at, s.stood) > 0.8f) s.stood = at, s.moved_at = now;
+  if (s.next >= s.way.size() || now - s.on_at > 12000 || now - s.moved_at > 4000) {
+    if (s.next < s.way.size()) {  // does not get through there
+      s.shut.push_back({at, s.way[s.next]});
+      REXLOG_INFO("[online] {} does not get from {:.1f} {:.1f} {:.1f} to {:.1f} {:.1f} {:.1f}", bot.name, at.x, at.y, at.z, s.way[s.next].x, s.way[s.next].y, s.way[s.next].z);
+    }
     s.way.clear(), s.cells.clear(), s.step = 3.0f, bot.doing = Doing::kNothing;
     return true;
   }
-  if (on || bot.doing != Doing::kElsewhere || now - bot.tasked_at > 5000) GoStraight(g, bot, s.way[s.next], 2.0f, now);
+  if (on || bot.doing != Doing::kElsewhere || now - bot.tasked_at > 5000) {
+    // Towards the farthest of them in a clear line: right below or right beside them they would only tread water.
+    size_t aim = s.next;
+    if (wet)
+      for (size_t i = std::min(s.next + 4, s.way.size() - 1); i > s.next && aim == s.next; i--)
+        if (OpenWater(g, at, s.way[i], bot.ped)) aim = i;
+    GoStraight(g, bot, s.way[aim], 2.0f, now);
+  }
+  if (wet && now - s.moved_at > 1200) {  // a few strokes straight up or down, which that order does not make
+    const Vec to = s.way[s.next] - at;
+    const Vec stroke = to * (1.4f / std::max(0.5f, Distance(s.way[s.next], at)));
+    g.Call(kSetEntityVelocity, {bot.ped, F(stroke.x), F(stroke.y), F(stroke.z)});
+  }
   return true;
 }
+
+}  // namespace
 
 // The place on the water that is nearest to someone on the shore, on the line to the boat.
 Vec Landing(const Game& g, const Vec& shore, const Vec& boat) {
@@ -1309,6 +1393,8 @@ Vec Landing(const Game& g, const Vec& shore, const Vec& boat) {
   }
   return boat;
 }
+
+namespace {
 
 // At the wheel of a bike, a jet ski or a boat of their own: along with the player.
 bool RidesAlong(const Mission& m, uint32_t player, uint32_t vehicle, uint32_t now) {
@@ -1607,6 +1693,19 @@ bool DivesThere(const Mission& m, uint32_t player, uint32_t now) {
   return Dives(m, player, now);
 }
 
+// The job is somewhere else by now, and they are still in a flooded tunnel: on to its end first. No other way leads out.
+bool LeavesTunnel(const Mission& m, uint32_t player, uint32_t now) {
+  const Game& g = m.g;
+  const uint32_t ped = g_match.bots[player - 1].ped;
+  if (!g_way_out.radius || !ped || SitsIn(g, ped)) return false;
+  const Vec at = g.Coords(ped);
+  if (at.z > -1.5f || (at.z > -3.0f && !Swims(g, ped)) || !UnderLand(g, at) || !KnownWaterNear(g, at)) return false;
+  const auto& all = g_things[size_t(g_match.side[player])];
+  if (std::any_of(all.begin(), all.end(), [](const Thing& t) { return t.what == Class::kPlace && (t.kind == kGet || t.kind == kHold); })) return false;
+  const Thing out = g_way_out;
+  return Dives(m, player, now, &out);
+}
+
 // After the player over a cliff, through the water, or on a ride of their own. To be asked before
 // anything else that brings them along, and before errands that lie at the foot of a cliff. True
 // while they are at it.
@@ -1623,8 +1722,10 @@ bool FollowsBySea(const Mission& m, uint32_t player, uint32_t now) {
   if (Jumps(player)) return false;
   if (const uint32_t in = SitsIn(g, bot.ped)) return along && AtTheControls(g, bot, in) && RidesAlong(m, player, in, now);
   // Those who go ahead of an idle player find the way themselves, too, unless the player swims before them.
-  if (team == g_match.side[0] && PlayerIdles(now)) {
-    if (Swims(g, bot.ped) && g_you.swims && SwimsAfter(m, player, now)) return true;
+  // Where the game knows the water, theirs is the way: nobody turns round in a tunnel to where the player got in.
+  const bool both_swim = g_you.swims && Swims(g, bot.ped), knows = g_searches[player].on && g_searches[player].known, ahead = both_swim && !knows && PlayerSwimsAhead(m, player);
+  if (team == g_match.side[0] && (PlayerIdles(now) || (both_swim && !ahead))) {
+    if (ahead && SwimsAfter(m, player, now)) return true;
     if (Dives(m, player, now)) return true;
   }
   if (!along) return team != g_match.side[0] && Dives(m, player, now);
@@ -1639,7 +1740,7 @@ bool FollowsBySea(const Mission& m, uint32_t player, uint32_t now) {
 
 void ForgetPeople() {
   g_leads = {}, g_leaving = {}, g_guards = {}, g_posts = {};
-  g_you = {}, g_trail = {}, g_leap = {}, g_searches = {}, g_edges = {};
+  g_you = {}, g_trail = {}, g_leap = {}, g_searches = {}, g_edges = {}, g_way_out = {};
 }
 
 }  // namespace gtav::online::bots

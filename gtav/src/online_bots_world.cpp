@@ -403,6 +403,10 @@ bool WaitsForMates(const Game& g, uint32_t player, uint32_t now) {
     Halt(g, bot, now);
     return true;
   }
+  // The player at one of its doors as well.
+  constexpr uint32_t kIsPedGettingIntoAVehicle = 0x82D0E490;
+  const uint32_t you = PedOf(g, 0);
+  if (you && !g.Dead(you) && !g.Call(kGetVehiclePedIsIn, {you, 0}) && g.Call(kIsPedGettingIntoAVehicle, {you}) && Distance(g.Coords(you), g.Coords(bot.vehicle)) < 12.0f) return Halt(g, bot, now), true;
   return false;
 }
 
@@ -580,7 +584,9 @@ bool TakesCar(const Mission& m, uint32_t player, const Vec& to, uint32_t now) {
     if (bot.vehicle != in) bot.vehicle = in, bot.vehicle_model = g.Call(kGetEntityModel, {in}), bot.lent = false, bot.doing = Doing::kNothing;
     // Between walls or against a gate for a minute, and back and forth does not help: out of it, and on with another one.
     if (const Vec car = g.Coords(in); !w.got_at || fresh || Distance(car, w.got_to) > 12.0f) w.got_to = car, w.got_at = std::max(now, 1u);
-    if (left > 24.0f && !w.gives_up && now - w.got_at > (left < 600.0f ? 24000u : 55000u)) {
+    // A floor below the road or above it, with the car at the edge: from there it is a ladder or stairs.
+    const bool other_floor = left < 80.0f && std::fabs(to.z - at.z) > 8.0f;
+    if (left > 24.0f && !w.gives_up && now - w.got_at > (other_floor ? 6000u : left < 600.0f ? 24000u : 55000u)) {
       w.gives_up = true, w.left_at = 0, w.leaves = 0;
       if (left < 600.0f) w.walks_until = std::max(now + 240000u, 1u);
       REXLOG_INFO("[online] {} leaves the car at {:.0f} {:.0f}, there is no way on", bot.name, w.got_to.x, w.got_to.y);

@@ -846,12 +846,19 @@ void PickUp(const Mission& m, uint32_t player, uint32_t who, uint32_t vehicle, u
   Vec& patch = patches[player];
   if (!Flies(g, vehicle)) {
     const float away = Distance2D(at, there);
+    if (by_foot && g.Call(kIsThisModelABoat, {bot.vehicle_model}) && !Swims(g, ped)) {
+      // Never at someone on land, over the bank: the crew comes to the boat, and for the player it goes to the water next to them.
+      const Vec bank = who ? at : Landing(g, there, at);
+      if (Distance2D(at, bank) > 25.0f && away < 3000.0f && waited > 15000) Steer(m, player, bank, now);
+      else Halt(g, bot, now);
+      return;
+    }
     if (by_foot && away < 3000.0f && (away > 120.0f || (!who && away > 18.0f && waited > 15000))) Steer(m, player, there, now);
     else Halt(g, bot, now);
     return;
   }
   if (g.Call(kIsThisModelAPlane, {bot.vehicle_model})) return PlaneWaits(m, player, vehicle, there, now);
-  if (AsFloat(g.Call(kGetHeightAboveGround, {ped})) > 8.0f && by_foot) {  // still under a parachute
+  if (AsFloat(g.Call(kGetHeightAboveGround, {ped})) > 8.0f && by_foot && !Swims(g, ped)) {  // still under a parachute; over a swimmer the ground is the bottom
     FlyTo(m, player, Vec{there.x + 60.0f, there.y + 60.0f, there.z + 90.0f}, 60.0f, false, now);
     return;
   }
@@ -860,7 +867,8 @@ void PickUp(const Mission& m, uint32_t player, uint32_t who, uint32_t vehicle, u
     FlyTo(m, player, at, 9.0f, true, now);  // stays
     return;
   }
-  const bool lands = AsFloat(g.Call(kGetHeightAboveGround, {vehicle})) < 5.0f && Distance2D(at, there) < (waited < 40000 ? 200.0f : 70.0f);
+  // Down where it is, but not when it hangs over the water beside the shore: it would go up again for that.
+  const bool lands = AsFloat(g.Call(kGetHeightAboveGround, {vehicle})) < 5.0f && Distance2D(at, there) < (waited < 40000 ? 200.0f : 70.0f) && !OverWater(g, at);
   if (!lands && Distance2D(patch, there) > 48.0f && !PatchNear(g, vehicle, there, at, patch)) {
     // Nowhere beside them: on the way back from there, or as near as it goes.
     const Vec back = (at - there) * (1.0f / std::max(1.0f, Distance2D(at, there)));
@@ -877,9 +885,18 @@ void WaitFor(const Mission& m, uint32_t player, uint32_t who, Wheel& w, uint32_t
     REXLOG_INFO("[online] {} waits for {}, {:.0f} m away", NameOf(player), NameOf(who), away);
     w.said_at = now;
   }
-  // A team mate who has found no way to it for a minute and a half, where nobody looks.
-  if (who && away >= 0 && now - w.waits_since > 90000 && AsFloat(g.Call(kGetHeightAboveGround, {w.vehicle})) < 6.0f && !g.OnScreen(g.Coords(PedOf(g, who)), 1.5f) &&
-      !g.OnScreen(g.Coords(w.vehicle), 4.0f)) {
+  struct Comes {
+    uint32_t who = kNone, nearer_at = 0;
+    float least = 1e9f;
+  };
+  static std::array<Comes, kMaxPlayers> comes;
+  Comes& c = comes[player];
+  if (c.who != who || c.nearer_at < w.waits_since) c = {who, now, away};
+  if (away < c.least - 6.0f) c.least = away, c.nearer_at = now;
+  // A team mate who has found no way to it and come no nearer for a minute and a half, where nobody looks: from
+  // inside nobody sees who gets in behind.
+  if (who && away >= 0 && now - c.nearer_at > 90000 && AsFloat(g.Call(kGetHeightAboveGround, {w.vehicle})) < 6.0f && Unseen(g, PedOf(g, who)) &&
+      (SitsIn(g, 0, w.vehicle) || !g.OnScreen(g.Coords(w.vehicle), 4.0f))) {
     g.Call(kSetPedIntoVehicle, {PedOf(g, who), w.vehicle, SeatToTake(m, w.vehicle, g_match.side[who], who)});
     REXLOG_WARN("[online] {} HELPED aboard, was {:.0f} m away", NameOf(who), away);
     w.waits_since = now;
@@ -902,6 +919,49 @@ void SaysStuck(const Bot& bot, Wheel& w, std::string_view what, uint32_t now) {
   w.said_at = now;
 }
 
+// A helicopter that does not wait but flies on, low over the road: after it, in line with it, then as fast as it is until
+// the car is under the hook. True when it is, and stays there.
+bool KeepsUnder(const Mission& m, uint32_t player, const Wheel& w, uint32_t cargobob, const Vec& under, uint32_t now) {
+  constexpr uint32_t kStraight = 1u << 24 | 4 | 16 | 32, kGetEntityForwardVector = 0x82C9AE40, kIsVehicleOnAllWheels = 0x82D50260;
+  struct Chase {
+    uint32_t car = 0, told_at = 0, said_at = 0;
+  };
+  static std::array<Chase, kMaxPlayers> chases;
+  const Game& g = m.g;
+  Bot& bot = g_match.bots[player - 1];
+  Chase& c = chases[player];
+  if (c.car != w.vehicle) c = {w.vehicle};
+  Vec nose, front;
+  g.Call(kGetEntityForwardVector, {cargobob}, &nose), g.Call(kGetEntityForwardVector, {w.vehicle}, &front);
+  const float flies = AsFloat(g.Call(kGetEntitySpeed, {cargobob})), drives = AsFloat(g.Call(kGetEntitySpeed, {w.vehicle})), flat = std::max(0.1f, std::hypot(nose.x, nose.y));
+  nose = {nose.x / flat, nose.y / flat, 0};
+  const Vec at = g.Coords(w.vehicle), gap = under - at;
+  const float along = gap.x * nose.x + gap.y * nose.y, aside = std::fabs(gap.x * nose.y - gap.y * nose.x), away = Distance2D(at, under);
+  if (now - c.said_at > 3000) {
+    c.said_at = now;
+    REXLOG_INFO("[online] {} goes after the hook: {:.0f} m behind it, {:.0f} m aside, {:.0f} m/s, it flies {:.0f} m/s", bot.name, along, aside, drives, flies);
+  }
+  bot.hurries_until = now + 3000;
+  // By the road as long as it is far off or round a corner, to where it will be by then.
+  if (away > 140.0f || (away > 40.0f && aside > 0.45f * away)) {
+    c.told_at = 0;
+    GoTo(m, player, under + nose * (flies * std::min(8.0f, away / 30.0f)), now);
+    return false;
+  }
+  if (std::fabs(along) < 4.0f && aside < 2.8f && std::fabs(drives - flies) < std::max(2.5f, 0.34f * flies)) return true;
+  const float want = std::clamp(flies + 0.5f * along, std::max(0.0f, flies - 7.0f), 42.0f);
+  if (!c.told_at || now - c.told_at > 500) {
+    const Vec to = under + nose * (15.0f + 1.5f * flies);
+    g.Call(kTaskVehicleDriveToCoord, {bot.ped, w.vehicle, F(to.x), F(to.y), F(at.z), F(std::max(want, 3.0f)), F(1.0f), 0, kStraight, F(2.0f), F(2.0f)});
+    c.told_at = std::max(now, 1u), bot.doing = Doing::kGoing, bot.tasked_at = now;
+  }
+  g.Call(kSetDriveTaskCruiseSpeed, {bot.ped, F(std::max(want, 3.0f))});
+  // The last metres want a finer foot than the game's drivers have.
+  if (away < 45.0f && front.x * nose.x + front.y * nose.y > 0.9f && std::fabs(drives - want) < 14.0f && g.Call(kIsVehicleOnAllWheels, {w.vehicle}))
+    g.Call(kSetVehicleForwardSpeed, {w.vehicle, F(drives + std::clamp(want - drives, -0.4f, 0.4f))});
+  return false;
+}
+
 // Under its hook and on it, as the script does it for a player at the wheel; true when the car hangs there.
 bool HookUp(const Mission& m, uint32_t player, Wheel& w, uint32_t cargobob, uint32_t now) {
   const Game& g = m.g;
@@ -912,18 +972,23 @@ bool HookUp(const Mission& m, uint32_t player, Wheel& w, uint32_t cargobob, uint
   g.Call(kOffsetInWorld, {cargobob, F(0.0f), F(1.8f), F(-6.0f)}, &under);
   if (g.Call(kGetGroundZ, {F(under.x), F(under.y), F(under.z), g.Scratch()})) under.z = AsFloat(rd(g.base, g.Scratch()));
   const float aside = Distance2D(g.Coords(car), under);
-  if (aside > 30.0f) {
+  const bool flies_on = AsFloat(g.Call(kGetEntitySpeed, {cargobob})) > 3.0f;
+  if (flies_on) {
+    if (!KeepsUnder(m, player, w, cargobob, under, now)) return false;
+  } else if (aside > 30.0f) {
     w.hook_since = 0;
     GoTo(m, player, under, now);
     return false;
   }
-  if (!w.hook_since) w.hook_since = now, bot.doing = Doing::kNothing;
-  SaysStuck(bot, w, "the car on the hook", now);
-  if (aside > 1.8f && (aside > 5.0f || now - w.hook_since < 15000)) {
-    Creep(g, bot, under, now);
-    return false;
+  if (!flies_on) {
+    if (!w.hook_since) w.hook_since = now, bot.doing = Doing::kNothing;
+    SaysStuck(bot, w, "the car on the hook", now);
+    if (aside > 1.8f && (aside > 5.0f || now - w.hook_since < 15000)) {
+      Creep(g, bot, under, now);
+      return false;
+    }
+    if (!Halt(g, bot, now)) return false;
   }
-  if (!Halt(g, bot, now)) return false;
   if (!g.Call(kHasRope, {cargobob})) g.Call(kMakeRope, {cargobob, 0}), g.Call(kRopeLength, {cargobob, F(6.0f), F(4.0f), 1});
   g.Call(kAttachToCargobob, {cargobob, car, kNone, F(0.0f), F(0.0f), F(1.0f)});
   g.Call(kKeepAttached, {cargobob, 1});
@@ -1020,6 +1085,8 @@ void Bring(const Mission& m, uint32_t player, uint32_t v, int team, Wheel& w, ui
     if (!FlyTo(m, player, drop.at, drop.radius * 0.8f, !up, now)) return;
     if (up && drop.at.z > 100 && std::fabs(here.z - drop.at.z) > std::max(60.0f, drop.radius)) return;
   } else if (by_the_way) {
+    constexpr uint32_t kGetPlayerWantedLevel = 0x82CE8C10;
+    if (g.Call(kGetPlayerWantedLevel, {0})) bot.hurries_until = now + 3000;  // away from them
     if (left > drop.radius * 0.3f) Steer(m, player, drop.at, now);
     if (left > drop.radius * 0.92f) return;
   } else if (left > std::clamp(drop.radius * 0.8f, 2.0f, 40.0f)) {
@@ -1174,6 +1241,35 @@ void AtTheWheel(const Mission& m, uint32_t player, uint32_t v, Wheel& w, uint32_
 }
 
 }  // namespace
+
+// One of the job's own people flies on with the hook to the end of his way, and is gone. A player steps on it; for a bot
+// at the wheel he goes slower as long as the car is far behind.
+void HookWaits(const Mission& m, uint32_t now) {
+  static uint32_t s_asked = 0, s_told = 0;
+  if (now - s_asked < 1000) return;
+  s_asked = now;
+  const Game& g = m.g;
+  for (uint32_t h = 0; h < 32; h++) {
+    const uint32_t cargobob = m.Vehicle(h);
+    if (!cargobob || !g.Exists(cargobob) || !HasHook(g.Call(kGetEntityModel, {cargobob})) || AsFloat(g.Call(kGetEntitySpeed, {cargobob})) < 3.0f) continue;
+    const uint32_t pilot = g.Call(kGetPedInVehicleSeat, {cargobob, kNone, 0});
+    if (!pilot || PlayerBehind(g, pilot) >= 0 || !MustLive(m, pilot, 0)) continue;
+    float away = 0;
+    int behind = 0;
+    for (uint32_t v = 0; v < 32; v++) {
+      const uint32_t car = m.Vehicle(v);
+      if (!car || car == cargobob || !g.Exists(car) || Flies(g, car) || g.Call(kIsEntityAttachedToEntity, {car, cargobob})) continue;
+      const uint32_t driver = g.Call(kGetPedInVehicleSeat, {car, kNone, 0});
+      if (const int who = driver ? PlayerBehind(g, driver) : -1; who > 0 && Distance2D(g.Coords(car), g.Coords(cargobob)) > away) away = Distance2D(g.Coords(car), g.Coords(cargobob)), behind = who;
+    }
+    if (away < 60.0f) continue;
+    if (!s_told || now - s_told > 60000) {
+      s_told = std::max(now, 1u);
+      REXLOG_WARN("[online] {} HELPED: the pilot waits a little for the car, it is {:.0f} m behind", g_match.bots[size_t(behind) - 1].name, away);
+    }
+    g.Call(kSetDriveTaskCruiseSpeed, {pilot, F(away > 300.0f ? 5.0f : 9.0f)});
+  }
+}
 
 // Those who sit in what a team has to take, and everybody who has to be: that is it. For the player's own
 // their console says so as well.

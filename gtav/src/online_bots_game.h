@@ -121,6 +121,8 @@ enum : uint32_t {
   kSetHeliBladesFullSpeed = 0x82D4FB30,
   kControlLandingGear = 0x82D51148,
   kGetHeightAboveGround = 0x82C9B028,
+  kIsPedSwimming = 0x82D0E350,
+  kIsPedSwimmingUnderWater = 0x82D0E390,
   kGetWaterHeight = 0x82D54308,
   kSetEntityNoCollisionEntity = 0x82CB2718,
   kSetVehicleBoostActive = 0x82C8F2D0,
@@ -315,6 +317,8 @@ struct Game {
   }
 };
 
+inline bool Swims(const Game& g, uint32_t ped) { return g.Call(kIsPedSwimming, {ped}) || g.Call(kIsPedSwimmingUnderWater, {ped}); }
+
 // Every player's part of the script globals: G1581767[p /*306*/] and G2390201[p /*223*/].
 constexpr uint32_t PlayerInfo(uint32_t player) { return 1581768 + 306 * player; }
 constexpr uint32_t PlayerState(uint32_t player) { return 2390202 + 223 * player; }
@@ -355,6 +359,7 @@ struct Bot {
   bool tag_shown = false;
   int team = -1;
   uint32_t still_since = 0, tasked_at = 0;
+  uint32_t hurries_until = 0;  // at the wheel with the police behind, or after something that does not wait
   int vote_wait = 0;
   bool follows_player = false;  // votes as the player does
 
@@ -504,6 +509,13 @@ void Votes(const Game& g, uint32_t player);
 // person playing, 1..N are bots[0..N-1].
 bool Enemies(uint32_t a, uint32_t b);
 uint32_t PedOf(const Game& g, uint32_t player);
+// Out of the picture, or behind something: under the ground or in a building, however much the camera points there.
+inline bool Unseen(const Game& g, uint32_t ped) {
+  const Vec at = g.Coords(ped);
+  if (!g.OnScreen(at, 1.5f)) return true;
+  const uint32_t you = PedOf(g, 0);
+  return Distance(at, g.Coords(you)) > 25.0f && !g.Call(kHasEntityClearLosToEntity, {you, ped, 17});
+}
 int PlayerBehind(const Game& g, uint32_t entity);  // whose person or car this is; -1 for nobody's
 // Who killed someone who is dead, or -1 for nobody. An explosion only says so a moment later: false until then.
 bool KilledBy(const Game& g, Bot& bot, uint32_t now, int& killer);

@@ -152,6 +152,13 @@ float Turned(float degrees) {
   return d < -180.0f ? d + 360.0f : d;
 }
 
+// The player stands at this reader, and someone of their own team asks.
+bool PlayerAtReader(const Mission& m, uint32_t player, uint32_t reader) {
+  const uint32_t thing = reader == kNone ? 0 : m.Thing(m.Get(kLists[3].net + reader));
+  return g_match.side[player] == g_match.side[0] && !g_match.own_dead && thing && m.Slot(0, kNearThing) == reader &&
+         Distance(m.g.Coords(PedOf(m.g, 0)), m.g.Coords(thing)) < 3.0f;
+}
+
 struct Worker {
   const Mission& m;
   const Game& g;
@@ -913,11 +920,7 @@ struct Worker {
       if (t.what == Class::kObject && t.kind == kWork && t.which != o && KindOf(m, t.which) == Kind::kCards) return any = true, t.which;
     return kNone;
   }
-  bool PersonAt(uint32_t reader) const {
-    const uint32_t thing = reader == kNone ? 0 : m.Thing(m.Get(kLists[3].net + reader));
-    return g_match.side[player] == g_match.side[0] && !g_match.own_dead && thing && m.Slot(0, kNearThing) == reader &&
-           Distance(g.Coords(PedOf(g, 0)), g.Coords(thing)) < 3.0f;
-  }
+  bool PersonAt(uint32_t reader) const { return PlayerAtReader(m, player, reader); }
   const Hands* MateAt(uint32_t reader) const {
     for (uint32_t p = 1; p <= g_match.bots.size() && p < kMaxPlayers; p++)
       if (p != player && g_match.side[p] == g_match.side[player] && g_hands[p].kind == Kind::kCards && g_hands[p].index == reader && now - g_hands[p].last < 1500)
@@ -1182,6 +1185,8 @@ struct Worker {
 };
 
 }  // namespace
+
+bool PlayersReader(const Mission& m, uint32_t player, uint32_t object_index) { return KindOf(m, object_index) == Kind::kCards && PlayerAtReader(m, player, object_index); }
 
 float HandsReach(const Mission& m, uint32_t object_index) {
   // Who has begun may move about: away from what blows up, to where a lock can be seen.

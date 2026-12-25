@@ -23,8 +23,6 @@ enum : uint32_t {
 
 bool FightIsOn(uint32_t now) { return g_match.fight_until && int32_t(g_match.fight_until - now) > 0; }
 
-bool HasHook(uint32_t model) { return model == Joaat("cargobob") || model == Joaat("cargobob2") || model == Joaat("cargobob3"); }
-
 struct Lift {
   uint32_t vehicle = 0, near_since = 0, asked_at = 0, told_at = 0, said_at = 0;
   bool looked = false, roof = false;  // what it stands under
@@ -75,6 +73,8 @@ void Hover(const Game& g, const Bot& bot, Lift& l, const Vec& under, uint32_t no
 }
 
 }  // namespace
+
+bool HasHook(uint32_t model) { return model == Joaat("cargobob") || model == Joaat("cargobob2") || model == Joaat("cargobob3"); }
 
 // Nobody gets out of the army's shut base on wheels or on foot: they take one of the job's helicopters nobody flies,
 // and without one they stay and keep their heads down.

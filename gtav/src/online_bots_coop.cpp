@@ -457,6 +457,15 @@ void Accompany(const Mission& m, uint32_t player, uint32_t now) {
     return;
   }
   if (FightWithThem(g, bot, now, 80)) return;
+  // A floor above or below them, or half way on the ladder between: the game's groups take that for beside the player.
+  constexpr uint32_t kGetIsTaskActive = 0x82D3D338, kOnLadder = 1;
+  if (std::fabs(at.z - g_you.at.z) > 3.5f || g.Call(kGetIsTaskActive, {bot.ped, kOnLadder})) {
+    if (bot.doing != Doing::kGoing || now - bot.tasked_at > 3500) {
+      WalkTo(g, bot, g_you.at, now);
+      bot.doing = Doing::kGoing, bot.tasked_at = now;
+    }
+    return;
+  }
   if (bot.doing != Doing::kNothing) g.Call(kClearPedTasks, {bot.ped}), bot.doing = Doing::kNothing;  // the group does the rest
 }
 
@@ -1400,27 +1409,40 @@ void CoopLetLie(const Game& g, Bot& bot) {
 void SparesCars(const Mission& m, uint32_t now) {
   constexpr uint32_t kSetEntityProofs = 0x82C9C1A8, kIsEntityUpright = 0x82C9BA68, kResetVehicleStuckTimer = 0x82D50B60;
   static std::array<uint32_t, 32> s_spared{}, s_fell_at{};
+  static std::array<bool, 32> s_held{};
   const Game& g = m.g;
   for (uint32_t v = 0; v < s_spared.size(); v++) {
     const uint32_t handle = m.Vehicle(v);
-    if (!handle || !g.Exists(handle)) { s_spared[v] = 0; continue; }
+    if (!handle || !g.Exists(handle)) { s_spared[v] = 0, s_held[v] = false; continue; }
     const uint32_t driver = g.Call(kGetPedInVehicleSeat, {handle, uint32_t(-1)});
     const bool empty = !driver && !g.Call(kGetPedInVehicleSeat, {handle, 0});
     // One of the crew who waits at the wheel for the others can't get out of the way (the boat under the bridge).
-    const bool waits = driver && PlayerBehind(g, driver) > 0 && !Flies(g, handle) && AsFloat(g.Call(kGetEntitySpeed, {handle})) < 2.5f;
+    const bool waits = driver && PlayerBehind(g, driver) > 0 && AsFloat(g.Call(kGetEntitySpeed, {handle})) < 2.5f && (!Flies(g, handle) || AsFloat(g.Call(kGetHeightAboveGround, {handle})) < 4.0f);
     bool wanted = false;
     for (int team = 0; (empty || waits) && team < 4; team++) wanted |= AfterIt(m, v, team);
-    if (!wanted || !empty || g.Call(kIsEntityUpright, {handle, F(50.0f)})) s_fell_at[v] = 0;
+    // With a bot at the wheel it lies there just as well, a bus with the whole crew in it: from inside nobody gets it up.
+    const bool lies = !g.Call(kIsEntityUpright, {handle, F(50.0f)}) && ((wanted && empty) || (driver && PlayerBehind(g, driver) > 0 && !Flies(g, handle) && AsFloat(g.Call(kGetEntitySpeed, {handle})) < 1.5f));
+    if (!lies) s_fell_at[v] = 0;
     else if (!s_fell_at[v]) s_fell_at[v] = std::max(now, 1u);
     else if (now - s_fell_at[v] > 2500) {
+      const Vec at = g.Coords(handle);
+      const uint32_t heading = g.Call(kGetEntityHeading, {handle});
+      g.Call(kSetEntityCoords, {handle, F(at.x), F(at.y), F(at.z + 0.6f), 1, 0, 0, 1});  // off the ground it lies on: turned where it is, it would stand in it
+      g.Call(kSetEntityRotation, {handle, F(0), F(0), heading, 2, 1});
       g.Call(kSetVehicleOnGroundProperly, {handle});
       for (uint32_t how = 0; how < 4; how++) g.Call(kResetVehicleStuckTimer, {handle, how});
-      REXLOG_INFO("[online] vehicle {} had tipped over and is set up again", v);
+      if (empty) REXLOG_INFO("[online] vehicle {} had tipped over and is set up again", v);
+      else REXLOG_WARN("[online] {} HELPED: vehicle {} had tipped over under them and is set up again", g_match.bots[size_t(PlayerBehind(g, driver)) - 1].name, v);
       s_fell_at[v] = 0;
     }
-    if (wanted == (s_spared[v] == handle)) continue;
-    g.Call(kSetEntityProofs, {handle, wanted, 0, 0, wanted, 0, 0, 0, 0});  // nor pushed to pieces, by a trailer's truck or the next car of their own
-    s_spared[v] = wanted ? handle : 0;
+    // Nor blown up under those who sit in it and wait, or who fly what the job is lost with: nobody dodges a missile there.
+    // The same for one of the job's own people at the controls whom it is lost with: the game lets him run into a mast.
+    const bool pilots = driver && PlayerBehind(g, driver) < 0 && Flies(g, handle) && MustLive(m, driver, 0);
+    wanted |= pilots;
+    const bool held = (wanted && waits) || pilots || (driver && PlayerBehind(g, driver) > 0 && Flies(g, handle) && MustLast(m, handle));
+    if (wanted == (s_spared[v] == handle) && held == s_held[v]) continue;
+    g.Call(kSetEntityProofs, {handle, wanted, held, held, wanted, 0, 0, 0, 0});  // nor pushed to pieces, by a trailer's truck or the next car of their own
+    s_spared[v] = wanted ? handle : 0, s_held[v] = held;
   }
 }
 
@@ -1438,7 +1460,7 @@ void LastsOnTheRoad(const Mission& m) {
   for (uint32_t v = 0; v < cars.size(); v++) {
     const uint32_t handle = m.Vehicle(v);
     Car& c = cars[v];
-    if (!handle || !g.Exists(handle) || g.Dead(handle) || Flies(g, handle)) { c = {}; continue; }
+    if (!handle || !g.Exists(handle) || g.Dead(handle) || (Flies(g, handle) && !MustLast(m, handle))) { c = {}; continue; }  // what the job is lost with, in the air as well
     const uint32_t driver = g.Call(kGetPedInVehicleSeat, {handle, kNone, 0});
     const bool ours = driver && PlayerBehind(g, driver) > 0;
     int health = int(g.Call(kGetEntityHealth, {handle}));
@@ -1452,6 +1474,16 @@ void LastsOnTheRoad(const Mission& m) {
     }
     c.health = health;
   }
+}
+
+// For tests: what an entity has been hurt with so far.
+std::string HurtBy(const Game& g, uint32_t entity) {
+  std::string by;
+  for (const char* const name : {"WEAPON_EXPLOSION", "WEAPON_RAMMED_BY_CAR", "WEAPON_RUN_OVER_BY_CAR", "WEAPON_FALL", "WEAPON_HELI_CRASH", "WEAPON_DROWNING", "WEAPON_DROWNING_IN_VEHICLE", "WEAPON_FIRE", "WEAPON_RPG", "WEAPON_GRENADELAUNCHER", "WEAPON_STICKYBOMB", "WEAPON_MINIGUN", "WEAPON_CARBINERIFLE", "WEAPON_PISTOL", "WEAPON_COMBATPISTOL", "WEAPON_APPISTOL", "WEAPON_MICROSMG", "WEAPON_SMG", "WEAPON_ADVANCEDRIFLE",
+                                 "WEAPON_MG", "WEAPON_COMBATMG", "WEAPON_PUMPSHOTGUN", "WEAPON_ASSAULTSHOTGUN", "WEAPON_SNIPERRIFLE", "WEAPON_HEAVYSNIPER",
+                                 "WEAPON_ASSAULTRIFLE", "VEHICLE_WEAPON_PLAYER_LAZER", "VEHICLE_WEAPON_PLAYER_BUZZARD", "VEHICLE_WEAPON_SPACE_ROCKET"})
+    if (g.Call(0x82D57720 /* HAS_ENTITY_BEEN_DAMAGED_BY_WEAPON */, {entity, Joaat(name), 0})) by += std::string(" ") + name;
+  return by;
 }
 
 // For tests: what the job's vehicles go through, and what of.
@@ -1472,11 +1504,7 @@ void WatchCars(const Mission& m) {
     if (c.handle != handle) c = {handle, body, engine, tank, drives};
     if (engine > c.engine - 120 && tank > c.tank - 120 && drives == c.drives) continue;
     const Vec at = g.Coords(handle);
-    std::string by;
-    for (const char* const name : {"WEAPON_EXPLOSION", "WEAPON_RAMMED_BY_CAR", "WEAPON_RUN_OVER_BY_CAR", "WEAPON_FALL", "WEAPON_FIRE", "WEAPON_RPG", "WEAPON_GRENADELAUNCHER", "WEAPON_STICKYBOMB", "WEAPON_MINIGUN", "WEAPON_CARBINERIFLE", "WEAPON_PISTOL", "WEAPON_COMBATPISTOL", "WEAPON_APPISTOL", "WEAPON_MICROSMG", "WEAPON_SMG", "WEAPON_ADVANCEDRIFLE",
-                                   "WEAPON_MG", "WEAPON_COMBATMG", "WEAPON_PUMPSHOTGUN", "WEAPON_ASSAULTSHOTGUN", "WEAPON_SNIPERRIFLE", "WEAPON_HEAVYSNIPER",
-                                   "WEAPON_ASSAULTRIFLE", "VEHICLE_WEAPON_PLAYER_LAZER", "VEHICLE_WEAPON_PLAYER_BUZZARD", "VEHICLE_WEAPON_SPACE_ROCKET"})
-      if (g.Call(0x82D57720 /* HAS_ENTITY_BEEN_DAMAGED_BY_WEAPON */, {handle, Joaat(name), 0})) by += std::string(" ") + name;
+    const std::string by = HurtBy(g, handle);
     REXLOG_INFO("[online] vehicle {} at {:.0f} {:.0f} {:.0f}: body {:.0f} to {:.0f}, engine {:.0f} to {:.0f}, tank {:.0f} to {:.0f}, {}, speed {:.0f}, hit by{}", v, at.x, at.y, at.z, c.body, body, c.engine, engine, c.tank, tank,
                 drives ? "drives" : "DOES NOT DRIVE", AsFloat(g.Call(kGetEntitySpeed, {handle})), by.empty() ? " nothing known" : by);
     c = {handle, body, engine, tank, drives};
@@ -1511,17 +1539,74 @@ void NoteJumps(const Game& g, uint32_t now) {
   }
 }
 
+// Off a ladder, or pushed over the edge beside it by the mate who comes after: a player gets hold of the rungs again, or
+// lands on his feet more often than not. They come down as fast as one slides, and live.
+void BreaksFalls(const Game& g, uint32_t now) {
+  constexpr uint32_t kIsPedFalling = 0x82D0CBC8, kSetEntityVelocity = 0x82C9C2A0, kParachuteState = 0x82D0CD48;
+  constexpr float kSlides = -5.0f, kDeepest = 32.0f;
+  struct Fall {
+    float z = 0;
+    uint32_t seen = 0, told = 0, spared = 0, until = 0;  // who can't be hurt just now: the game counts the height, however slow they are at the end
+  };
+  static std::array<Fall, kMaxPlayers> falls;
+  for (uint32_t p = 1; p <= g_match.bots.size(); p++) {
+    const Bot& bot = g_match.bots[p - 1];
+    Fall& f = falls[p];
+    if (f.spared && (f.spared != bot.ped || int32_t(now - f.until) > 0)) {
+      if (g.Exists(f.spared)) g.Call(kSetEntityInvincible, {f.spared, 0});
+      f.spared = 0;
+    }
+    if (!bot.ped || bot.lifeless || !g.Exists(bot.ped) || g.Dead(bot.ped) || !g.Call(kIsPedFalling, {bot.ped})) { f.seen = 0; continue; }
+    const float z = g.Coords(bot.ped).z;
+    const uint32_t since = now - f.seen;
+    const float speed = f.seen && since ? (z - f.z) * 1000.0f / float(since) : 0.0f;
+    if (!f.seen || since) f.z = z, f.seen = std::max(now, 1u);
+    if (speed > kSlides - 1.0f || int(g.Call(kParachuteState, {bot.ped})) >= 0 || AsFloat(g.Call(kGetHeightAboveGround, {bot.ped})) > kDeepest) continue;
+    g.Call(kSetEntityVelocity, {bot.ped, 0, 0, F(kSlides)});
+    if (!f.spared) g.Call(kSetEntityInvincible, {bot.ped, 1}), f.spared = bot.ped;
+    f.until = now + 1500;
+    if (now - f.told > 5000) REXLOG_INFO("[online] {} falls at {:.0f} m/s, {:.0f} m above the ground, and slides instead", bot.name, -speed, AsFloat(g.Call(kGetHeightAboveGround, {bot.ped})));
+    f.told = now;
+  }
+}
+
+// For tests: those of the job's own people it is lost with, once a second while they live, and what they died of.
+void WatchPeople(const Mission& m, uint32_t now) {
+  struct Who {
+    uint32_t ped = 0, said_at = 0;
+    bool dead = false;
+  };
+  static std::array<Who, 60> all{};
+  const Game& g = m.g;
+  for (uint32_t p = 0; p < all.size(); p++) {
+    const uint32_t ped = MustLive(m, p) ? m.Thing(m.Get(13923 + p)) : 0;
+    Who& w = all[p];
+    if (w.ped != ped) w = {ped, 0, false};
+    if (!ped || w.dead) continue;
+    w.dead = g.Dead(ped);
+    if (!w.dead && now - w.said_at < 1000) continue;
+    w.said_at = now;
+    const uint32_t in = g.Call(kGetVehiclePedIsIn, {ped, 0});
+    const Vec at = g.Coords(ped);
+    REXLOG_INFO("[online] must live: person {} at {:.0f} {:.0f} {:.0f}, {:.0f} m above the ground, {:.0f} m/s, health {}, in {:X} with {} (engine {:.0f}), seat 0 {}, {:.0f} m from the player{}", p, at.x, at.y, at.z,
+                AsFloat(g.Call(kGetHeightAboveGround, {in ? in : ped})), AsFloat(g.Call(kGetEntitySpeed, {in ? in : ped})), int(g.Call(kGetEntityHealth, {ped})), in, in ? int(g.Call(kGetEntityHealth, {in})) : 0,
+                in ? AsFloat(g.Call(0x82D50A18, {in})) : 0.0f, in && g.Call(kGetPedInVehicleSeat, {in, kNone, 0}) == ped ? "his" : "not his", Distance(at, g_you.at),
+                w.dead ? " DEAD, hurt by" + HurtBy(g, ped) + (in ? " / the vehicle by" + HurtBy(g, in) : "") : "");
+  }
+}
+
 void CoopTick(const Mission& m, uint32_t now) {
   const Game& g = m.g;
+  BreaksFalls(g, now);
   if (Testing() && (g_match.frame & 3) == 2) NoteJumps(g, now);
-  if (Testing() && (g_match.frame & 7) == 3) WatchCars(m);
+  if (Testing() && (g_match.frame & 7) == 3) WatchCars(m), WatchPeople(m, now);
   if ((g_match.frame & 1) == 0) LastsOnTheRoad(m);
-  if ((g_match.frame & 7) == 5) SparesCars(m, now);
+  if ((g_match.frame & 7) == 5) SparesCars(m, now), HookWaits(m, now);
   LookAtLeader(g);
   if (g_you.moving) g_you.moved_at = now;
   if (!g_you.stays_since || g_you.dead || Distance(g_you.at, g_you.stays_at) > 8.0f) g_you.stays_at = g_you.at, g_you.stays_since = std::max(now, 1u);
   if ((g_match.frame & 7) == 0) Listen(g, now), MakeFoes(m), CountGuards(m), ListErrands(m), ShareWings(m, now), ShareWheels(m, now), HackByPhone(m, now), OpenByPhone(m, now);
-  if ((g_match.frame & 7) == 5) PutMasks(m, now);
+  if ((g_match.frame & 7) == 5) PutMasks(m, now), OpenDoors(m, now);
   for (uint32_t p = 1; p <= g_match.bots.size(); p++) g_match.with_player[p] = !OnErrand(p);
   if (Testing() && (g_match.frame & 7) == 1) {  // who is noticed by whom
     static std::array<uint32_t, 60> seen{};
@@ -1690,6 +1775,7 @@ void ActCoop(const Mission& m, uint32_t player, uint32_t now) {
   }
   // Over a cliff or through the water after the player: before anything they do together with the player.
   const bool own_work = OnErrand(player) ? !Shared(g_errands[player].thing) : team != g_match.side[0] && MayFinish(m, team) && HasErrands(m, team);
+  if (on_foot && LeavesTunnel(m, player, now)) return;
   if (on_foot && !own_work && FollowsBySea(m, player, now)) {
     if (g_errands[player].on && !g_errands[player].carries) DropErrand(m, player);
     return;
