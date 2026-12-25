@@ -980,9 +980,9 @@ bool ComesDown(const Game& g, uint32_t ped, const std::string& name, Jumper& j, 
       if (closed > 3500 && closed < 5000) g.Call(kTaskParachute, {ped, 1, 1}), g.Call(kForceAiUpdate, {ped, 1, 1});
       else g.Call(kForceOpen, {ped});
     }
-    const bool without = int(g.Call(kGetParachuteState, {ped})) < 0, down = without && up < 4.0f;
+    const bool without = int(g.Call(kGetParachuteState, {ped})) < 0, down = Swims(g, ped) || (without && up < 4.0f);
     // Another order, or a fright, has taken the parachute's place: again, while there is room to open it.
-    if (without && up > 25.0f && now - j.again > 700) {
+    if (!down && without && up > 25.0f && now - j.again > 700) {
       constexpr uint32_t kTaskStatus = 0x82D3D380;
       j.again = now;
       REXLOG_INFO("[online] {} has let go of the parachute {:.0f} m up: enters {} follows {} fights {} sequence {}", name, up, g.Call(kTaskStatus, {ped, 0x950B6492}), g.Call(kTaskStatus, {ped, 0x2A89B8A7}),
@@ -1030,6 +1030,15 @@ bool PersonJumps(const Game& g, uint32_t ped, const Vec& to, uint32_t now) {
 bool FarFromRunway(const Vec& to) {
   Pilot p;
   return !RunwayAt(to, p) || p.far_off;
+}
+
+// Whether the helicopter they sit in comes down there by itself.
+bool LandsNear(const Game& g, uint32_t vehicle, const Vec& to) {
+  for (uint32_t p = 1; p <= g_match.bots.size(); p++) {
+    const Pilot& pilot = g_pilots[p];
+    if (pilot.vehicle == vehicle && pilot.stops && Distance2D(pilot.goal, to) < 220.0f && AtTheControls(g, g_match.bots[p - 1], vehicle)) return true;
+  }
+  return false;
 }
 
 const Vec& JumpGoal(uint32_t player) { return g_jumpers[player].to; }

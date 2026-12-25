@@ -52,6 +52,21 @@ std::array<uint32_t, 4> g_listed{kNone, kNone, kNone, kNone};  // the rule of ea
 // What they have without carrying it: some things do not go on a back.
 std::array<uint32_t, kMaxPlayers> g_pockets;
 
+// It is in their hand to look at, then; out of sight while they sit in something.
+void ShowInHand(const Game& g, const Bot& bot, uint32_t thing) {
+  constexpr uint32_t kAttachEntityToEntity = 0x82C9BBD0, kGetPedBoneIndex = 0x82D11268, kRightHand = 28422;
+  const bool afoot = !g.Call(kGetVehiclePedIsIn, {bot.ped, 0});
+  if (!g.Call(kIsEntityAttachedToEntity, {thing, bot.ped}))
+    g.Call(kAttachEntityToEntity, {thing, bot.ped, g.Call(kGetPedBoneIndex, {bot.ped, kRightHand}), F(0.05f), 0, F(-0.12f), 0, 0, 0, 0, 0, 0, 0, 2, 1});
+  g.Call(kSetEntityVisible, {thing, afoot && g.Call(kIsEntityAttachedToEntity, {thing, bot.ped}) ? 1u : 0u, 0});
+}
+
+void OutOfHand(const Game& g, uint32_t thing) {
+  constexpr uint32_t kDetachEntity = 0x82CB26D0;
+  if (g.Call(kIsEntityAttachedToAnyPed, {thing})) g.Call(kDetachEntity, {thing, 1, 1});
+  g.Call(kSetEntityVisible, {thing, 1, 0});
+}
+
 std::vector<Thing> ThingsOf(const Mission& m, int team) {
   std::vector<Thing> all;
   const uint32_t rule = m.Rule(team);
@@ -516,7 +531,15 @@ bool Reach(const Mission& m, uint32_t player, const Vec& to, float within, uint3
   };
   // Not after somebody they have to bring aboard: for that it comes down again.
   const bool for_them = g_errands[player].on && g_errands[player].thing.what == Class::kPerson && g_errands[player].thing.kind == kDeliver;
-  if (Jumps(player) || (flies && !wheel && !for_them && AsFloat(g.Call(kGetHeightAboveGround, {in})) > 60.0f && !OverGround(g, to))) {
+  // Over the place, not as soon as they are in the air: whoever flies takes them there.
+  static std::array<uint32_t, kMaxPlayers> aloft{}, aloft_seen{};
+  if (!flies || now - aloft_seen[player] > 5000) aloft[player] = now;
+  aloft_seen[player] = now;
+  const auto over_it = [&] {
+    if (now - aloft[player] > 150000) return true;
+    return !LandsNear(g, in, to) && Distance2D(at, to) < std::min(600.0f, 100.0f + 1.8f * AsFloat(g.Call(kGetHeightAboveGround, {in})));
+  };
+  if (Jumps(player) || (flies && !wheel && !for_them && AsFloat(g.Call(kGetHeightAboveGround, {in})) > 60.0f && !OverGround(g, to) && over_it())) {
     if (JumpTo(m, player, to, now)) ForgetJump(player), bot.vehicle = 0, bot.lent = false;
     return false;
   }
@@ -1038,13 +1061,14 @@ void ObjectErrand(const Mission& m, uint32_t player, Errand& e, uint32_t now) {
     bot.cargo = int(o), bot.took_at = now;
     if (now - e.work_since > 3000 && !g.Call(kIsEntityAttachedToEntity, {object, bot.ped})) {
       // It does not go on the back, as in some rooms: in the pocket, then. The host only wants to be told.
-      g.Call(kSetEntityVisible, {object, 0, 0});
+      ShowInHand(g, bot, object);
       pocket = object;
       REXLOG_WARN("[online] {} HELPED: has object {} without carrying it", bot.name, o);
     }
     return;
   }
   m.Slot(player, 8, o), m.Slot(player, Mission::kObjectsHeld, 1);
+  if (pocket == object) ShowInHand(g, bot, object);
   if (int(m.Get(kLists[3].respawns + o)) > 0) return;
   if (e.thing.kind == kGet) {
     if (!e.told) e.told = Done(m, player, kObjectTaken, o, now);
@@ -1055,7 +1079,7 @@ void ObjectErrand(const Mission& m, uint32_t player, Errand& e, uint32_t now) {
   if (!drop.any || Distance2D(g.Coords(bot.ped), drop.at) > drop.radius * 0.9f) return;  // on the way, below
   if (!e.told && Done(m, player, kObjectHome, 1u << (o % 32), now)) {
     e.told = true;
-    if (pocket == object) g.Call(kSetEntityVisible, {object, 1, 0}), pocket = 0;
+    if (pocket == object) OutOfHand(g, object), pocket = 0;
     g.Call(kDetachPortablePickup, {object});
     bot.cargo = -1, m.Slot(player, Mission::kObjectsHeld, 0);
   }
@@ -1220,7 +1244,7 @@ void HandOver(const Mission& m, uint32_t player, uint32_t ped) {
   g_shunned[player] = {};
   const uint32_t pocket = std::exchange(g_pockets[player], 0);
   if (!pocket || !g.Exists(pocket)) return;
-  g.Call(kSetEntityVisible, {pocket, 1, 0});
+  OutOfHand(g, pocket);
   g.Call(kAttachPortablePickup, {pocket, ped});
   REXLOG_INFO("[online] the player has the bag now, on the back {}", g.Call(kIsEntityAttachedToEntity, {pocket, ped}));
 }
@@ -1231,7 +1255,7 @@ void DropErrand(const Mission& m, uint32_t player) {
   if (player > g_match.bots.size()) return;
   Bot& bot = g_match.bots[player - 1];
   if (uint32_t& pocket = g_pockets[player]; pocket && (!bot.ped || m.g.Dead(bot.ped))) {  // lies there again, for the next one
-    if (m.g.Exists(pocket)) m.g.Call(kSetEntityVisible, {pocket, 1, 0});
+    if (m.g.Exists(pocket)) OutOfHand(m.g, pocket);
     pocket = 0;
   }
   bot.boarding_at = 0, bot.cargo = -1;

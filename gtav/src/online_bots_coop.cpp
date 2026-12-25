@@ -24,6 +24,7 @@ struct Leader {
   Vec at;
   bool dead = false, moving = false, by_road = false;
   bool high = false;  // in the air, where nobody can be put beside them
+  bool afloat = false;
   Vec stood;          // the last place where they were not
   uint32_t moved_at = 0;
   Vec stays_at;       // and since when they are about there
@@ -36,7 +37,9 @@ void LookAtLeader(const Game& g) {
   g_you.at = g.Coords(g_you.ped);
   g_you.dead = g.Dead(g_you.ped);
   const float height = AsFloat(g.Call(kGetHeightAboveGround, {g_you.vehicle ? g_you.vehicle : g_you.ped}));
-  g_you.high = height > 25.0f;
+  // Out at sea the ground is that of the sea.
+  g_you.afloat = height > 5.0f && (g_you.vehicle ? g.Call(kIsThisModelABoat, {g.Call(kGetEntityModel, {g_you.vehicle})}) != 0 : Swims(g, g_you.ped));
+  g_you.high = height > 25.0f && !g_you.afloat;
   if (height < 5.0f && !g_you.dead) g_you.stood = g_you.at;
   g_you.moving = AsFloat(g.Call(kGetEntitySpeed, {g_you.vehicle ? g_you.vehicle : g_you.ped})) > 3.0f;
   const uint32_t model = g_you.vehicle ? g.Call(kGetEntityModel, {g_you.vehicle}) : 0;
@@ -1433,12 +1436,14 @@ bool PlaceNear(const Mission& m, uint32_t player, Vec& at, bool& sure) {
     return std::any_of(all.begin(), all.end(), [&](const Thing& t) { return !IsClock(m, t) && Distance(t.at, fell) < 250.0f && Distance(t.at, g_you.at) > 250.0f; });
   };
   const bool own_part = (fell.x || fell.y) && Distance(fell, g_you.at) > 80.0f && (g_match.side[player] != g_match.side[0] || works_there());
-  const Vec around = own_part ? fell : g_you.high ? g_you.stood : g_you.at;
+  // On board of a ship, with the player in a boat beside it or still on the way: there again, not in the sea and not on the shore.
+  const bool aboard = !own_part && fell.z > 1.5f && (g_you.high || g_you.afloat) && Distance(fell, g_you.at) < 600.0f && m.g.Call(kGetWaterHeight, {F(fell.x), F(fell.y), F(fell.z + 20.0f), m.g.Scratch()});
+  const Vec around = own_part || aboard ? fell : g_you.high ? g_you.stood : g_you.at;
   const int team = g_match.side[player];
   // Where nobody may leave, close by: from farther off the way back may lead round a house and out of it.
   const bool bounded = !InBounds(m, team, around + Vec{130.0f, 0, 0}) || !InBounds(m, team, around - Vec{130.0f, 0, 0});
-  const bool outside = !m.g.Call(kGetInteriorFromEntity, {own_part ? g_match.bots[player - 1].ped : g_you.ped});
-  if (own_part && outside && OnOwnTrail(m, player, fell, at)) return sure = true;
+  const bool outside = !m.g.Call(kGetInteriorFromEntity, {own_part || aboard ? g_match.bots[player - 1].ped : g_you.ped});
+  if ((own_part || aboard) && outside && OnOwnTrail(m, player, fell, at)) return sure = true;
   const auto indoors = [&](const Vec& p) { return m.g.Call(kGetInteriorFromCollision, {F(p.x), F(p.y), F(p.z + 0.6f)}) != 0; };
   Vec pen;
   bool penned = false;
@@ -1831,6 +1836,7 @@ void ActCoop(const Mission& m, uint32_t player, uint32_t now) {
     if (JumpTo(m, player, down, now)) ForgetJump(player), bot.vehicle = 0, bot.lent = false;
     return;
   }
+  if (!g_errands[player].carries && ClearsSky(m, player, now)) return;
   // The rule has changed a moment ago: what they know is still that of the last one.
   if (!ListIsNew(m, team) || !ListIsNew(m, g_match.side[0])) return;
   // Both hands and eyes are on the phone; the others see to whoever shoots.

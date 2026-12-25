@@ -129,6 +129,7 @@ bool GunnerAct(const Mission& m, uint32_t player, uint32_t vehicle, uint32_t now
 uint32_t GunSeat(const Game& g, uint32_t vehicle);  // a free seat with a gun, kNone when there is none
 // Somebody or something the job wants destroyed that is best reached from the air or a vehicle; true while they are at it.
 bool AirDestroy(const Mission& m, uint32_t player, uint32_t target, uint32_t now);
+bool ClearsSky(const Mission& m, uint32_t player, uint32_t now);  // a gunship that circles over them
 void ForgetAir();
 void ForgetAir(uint32_t player);  // in another body from now on
 

@@ -906,7 +906,8 @@ double Round3(double v) {
 }
 
 // The yacht with rooms in it belongs to an add-on pack; the one of the story, at the same place, has only
-// decks. What lies in a room is put beside what lies on deck.
+// decks. What lies in a room is put beside what lies on deck. Never with the pack: the walls of the one would
+// stand in the doors of the other.
 bool WithoutRooms(Json& mission) {
   Json *gen = mission.Find("gen"), *obj = mission.Find("obj");
   if (!gen || !obj) return false;
@@ -941,7 +942,7 @@ bool WithoutRooms(Json& mission) {
 std::string JobFile(std::string doc, bool packs) {
   if (auto job = Json::Parse(doc)) {
     Json* mission = job->Find("mission", Json::kObject);
-    const bool fitted = mission && FitJob(*mission), moved = mission && WithoutRooms(*mission);
+    const bool fitted = mission && FitJob(*mission), moved = mission && !packs && WithoutRooms(*mission);
     if (fitted || moved) {
       doc.clear();
       job->Write(doc, false);

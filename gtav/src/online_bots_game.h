@@ -554,6 +554,8 @@ bool LineFree(const Game& g, const Vec& from, const Vec& to, uint32_t ignore, ui
 bool BySight(const Game& g, Bot& bot, const Vec& to, float speed, uint32_t now);
 bool LooksForWayOut(const Bot& bot);  // they stand still for it
 bool OnWayOut(const Bot& bot);       // and drive it
+void WedgedAgain(Bot& bot, const Vec& at, uint32_t now);  // on foot, between things the game's own ways do not know of
+bool FeelsWay(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t now);  // round those: true while they are at it
 bool WayOut(const Game& g, Bot& bot, const Vec& to, uint32_t now);  // off a car park's roof, out of a yard: true while they are at it
 void Ram(const Game& g, Bot& bot, uint32_t prey, const Vec& way, bool legs, uint32_t now);
 bool BackIn(const Game& g, Bot& bot, uint32_t now);

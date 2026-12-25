@@ -1430,6 +1430,35 @@ bool FromTheGround(const Mission& m, uint32_t player, uint32_t craft, uint32_t n
 
 }  // namespace
 
+// An aircraft with gunmen that circles over them: nobody lives long under it, wanted down by the job or not. Two at a time
+// look after it, the others go on with their work.
+bool ClearsSky(const Mission& m, uint32_t player, uint32_t now) {
+  constexpr float kNear = 130.0f;
+  constexpr uint32_t kFirst = 5000;
+  struct Over {
+    uint32_t craft = 0, since = 0, seen = 0;
+  };
+  static std::array<Over, kMaxPlayers> overs;
+  const Game& g = m.g;
+  const Bot& bot = g_match.bots[player - 1];
+  Over& o = overs[player];
+  if (!bot.ped || g.Dead(bot.ped) || g.Call(kGetVehiclePedIsIn, {bot.ped, 0}) || Swims(g, bot.ped) || g.Call(kGetInteriorFromEntity, {bot.ped})) return false;
+  LookUp(m, now);
+  const Vec at = g.Coords(bot.ped);
+  uint32_t craft = 0;
+  float least = kNear;
+  for (const Foe& f : g_sky.foes)
+    if (const float away = Distance(f.at, at); !f.teams && !f.wrecked_at && away < least + (f.craft == o.craft ? 40.0f : 0.0f) && f.at.z - at.z > 8.0f) least = away, craft = f.craft;
+  if (!craft) return false;
+  if (o.craft != craft || now - o.seen > 6000) o = {craft, now, now};
+  o.seen = now;
+  if (now - o.since < kFirst) return false;
+  int others = 0;
+  for (uint32_t p = 1; p <= g_match.bots.size(); p++)
+    if (p != player && g_shooters[p].craft == craft && g_shooters[p].shot_at && now - g_shooters[p].shot_at < 9000) others++;
+  return others < 2 && FromTheGround(m, player, craft, now);
+}
+
 // Without a target: whatever the job wants down that is up there, near them.
 bool AirDestroy(const Mission& m, uint32_t player, uint32_t target, uint32_t now) {
   const Game& g = m.g;

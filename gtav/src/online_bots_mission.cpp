@@ -329,6 +329,7 @@ void Died(const Mission& m, uint32_t player, uint32_t now) {
     ShowTag(g, bot, false);
     RemoveBlip(g, bot);
     DropErrand(m, player);
+    ForgetJump(player);
     CoopLetLie(g, bot);
     return;
   }

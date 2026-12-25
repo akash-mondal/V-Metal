@@ -180,6 +180,7 @@ bool InTheWay(const Game& g, uint32_t vehicle);  // does a car or another plane 
 bool ClearsTheWay(const Mission& m, uint32_t player, uint32_t plane, uint32_t now);  // before they get in; true while they are at it
 void PilotFrame(const Mission& m);  // once a frame
 bool OverWater(const Game& g, const Vec& at);
+bool LandsNear(const Game& g, uint32_t vehicle, const Vec& to);
 // Is the job lost with this vehicle, for any of the teams, as it stands now?
 inline bool MustLast(const Mission& m, uint32_t vehicle) {
   constexpr uint32_t kCritical = 11320;

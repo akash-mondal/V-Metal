@@ -498,6 +498,49 @@ bool WalksIntoBase(const Game& g, Bot& bot, uint32_t now) {
   return true;
 }
 
+// On foot, on a way that leads on, and they do not get on: a door that knows only the player is opened for them,
+// and one that is not locked but stays shut lets them pass.
+void OpensOnFoot(const Game& g, Bot& bot, const Vec& at, uint32_t now) {
+  constexpr uint32_t kGetEntityType = 0x82C9B4E8, kObject = 3, kSetStateOfClosestDoor = 0x82CE2F10, kGetStateOfClosestDoor = 0x82CE2F48;
+  static std::array<uint32_t, kMaxPlayers> s_probed{}, s_told{};
+  const size_t i = size_t(&bot - g_match.bots.data()) % kMaxPlayers;
+  if (now - s_probed[i] < 700) return;
+  s_probed[i] = now;
+  const float turn = AsFloat(g.Call(kGetEntityHeading, {bot.ped})) * 0.0174533f;
+  uint32_t wall = 0;
+  Vec where;
+  for (int k = 0; k < 10; k++) {
+    const float side = turn + 0.5f * float((k / 2 + 1) / 2) * (k / 2 % 2 ? 1.0f : -1.0f);
+    const Vec from = at + Vec{0, 0, k % 2 ? 0.4f : -0.3f}, to = from + Vec{-std::sin(side), std::cos(side), 0} * 1.6f;
+    const uint32_t test = g.Call(0x82D14B88 /* START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE */, {F(from.x), F(from.y), F(from.z), F(to.x), F(to.y), F(to.z), 1 | 16, bot.ped, 7});
+    const uint32_t answer = g.Scratch();
+    wr(g.base, answer, 0), wr(g.base, answer + 48, 0);
+    g.Call(0x82D14D50 /* GET_SHAPE_TEST_RESULT */, {test, answer, answer + 16, answer + 32, answer + 48});
+    if (!rd(g.base, answer)) continue;
+    const uint32_t thing = rd(g.base, answer + 48);
+    if (!wall) wall = 1, where = {AsFloat(rd(g.base, answer + 16)), AsFloat(rd(g.base, answer + 20)), AsFloat(rd(g.base, answer + 24))};
+    if (!thing || !g.Exists(thing) || g.Call(kGetEntityType, {thing}) != kObject) continue;
+    const uint32_t model = g.Call(kGetEntityModel, {thing});
+    const Vec door = g.Coords(thing);
+    // Locked by the job: it stays shut until they have what opens it.
+    wr(g.base, answer, 0);
+    g.Call(kGetStateOfClosestDoor, {model, F(door.x), F(door.y), F(door.z), answer, answer + 16});
+    const bool locked = rd(g.base, answer) != 0;
+    if (now - s_told[i] > 10000) {
+      s_told[i] = now;
+      REXLOG_INFO("[online] {} stands before a thing {:08X} at {:.1f} {:.1f} {:.1f}, on foot at {:.1f} {:.1f} {:.1f}: {}", bot.name, model, door.x, door.y, door.z, at.x, at.y, at.z, locked ? "locked" : "opened");
+    }
+    if (locked) return;
+    g.Call(kSetStateOfClosestDoor, {model, F(door.x), F(door.y), F(door.z), 0, F(0), 0});
+    g.Call(kSetEntityNoCollisionEntity, {bot.ped, thing, 1}), g.Call(kSetEntityNoCollisionEntity, {thing, bot.ped, 1});
+    return;
+  }
+  if (wall && now - s_told[i] > 10000) {
+    s_told[i] = now;
+    REXLOG_INFO("[online] {} stands before a wall at {:.1f} {:.1f} {:.1f}, on foot at {:.1f} {:.1f} {:.1f}", bot.name, where.x, where.y, where.z, at.x, at.y, at.z);
+  }
+}
+
 // Between a crate and a wall, where no way the game knows begins: out to the side that is open. True while they are at that.
 bool Squeezes(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t now) {
   constexpr uint32_t kStands = 6000, kTakes = 2500, kSolid = 1 | 2 | 16;
@@ -539,6 +582,7 @@ bool Squeezes(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t no
   w.tried |= 1u << which;
   g.Call(kTaskGoStraightToCoord, {bot.ped, F(best.x), F(best.y), F(best.z), F(1.5f), kNone, F(40000.0f), F(0.4f)});
   w.until = std::max(now + (mate ? 9000 : kTakes), 1u), bot.doing = Doing::kGoing, bot.tasked_at = now;
+  WedgedAgain(bot, at, now);
   REXLOG_INFO("[online] {} stands wedged at {:.0f} {:.0f} and steps out {:.1f} m", bot.name, at.x, at.y, most);
   return true;
 }
@@ -625,6 +669,7 @@ void WalkTo(const Game& g, Bot& bot, const Vec& to, uint32_t now) {
       bot.detour = 1, helped.times++;
     }
   }
+  if (FeelsWay(g, bot, at, to, now)) return bot.was_at = {1e6f, 1e6f, 0}, void();
   if (Squeezes(g, bot, at, to, now)) return;
   // The whole way first, over roofs and round walls, as long as the game finds one; it does not get
   // nearer all the time. Left alone while they are on it.
@@ -641,6 +686,7 @@ void WalkTo(const Game& g, Bot& bot, const Vec& to, uint32_t now) {
     const uint32_t route = fought ? 0 : g.Call(kGetNavmeshRouteResult, {bot.ped});  // 0: something else has taken them off it
     if (route && whole.since && Distance2D(whole.to, to) < 5.0f + 0.1f * away && now - whole.since < 90000) {
       if (Distance(whole.at, at) > 2.0f) whole.at = at, whole.moved_at = now;
+      if (route == kRoute && now - whole.moved_at > 1500) OpensOnFoot(g, bot, at, now);
       if (route == kRoute && now - whole.moved_at < 5000) return bot.detour = 0, bot.nearer_at = now, void();
       if (route == kNoRoute || now - whole.moved_at > 5000) {
         const auto loaded = [&](const Vec& o) { return g.Call(0x82D1EE38, {F(o.x - 5), F(o.y - 5), F(o.z - 20), F(o.x + 5), F(o.y + 5), F(o.z + 20)}); };
