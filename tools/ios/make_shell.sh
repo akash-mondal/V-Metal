@@ -51,6 +51,8 @@ JSON
 xcrun actool "$ICONS/Assets.xcassets" --compile "$APP" --platform iphoneos --minimum-deployment-target 17.0 \
   --app-icon AppIcon --target-device iphone --target-device ipad --output-partial-info-plist "$ICONS/partial.plist" >/dev/null
 rm -rf "$ICONS"
+# The pictures of the touch controls.
+cp "$(dirname "$SHELL_EXE")"/icon_*.png "$APP/"
 cp "$IFACE/gtav_hooks.h" "$IFACE/gtav_game.exports" "$IFACE/gtav_game.undefs" "$OUT/interface/"
 cp "$R/tools/game_dll/libSystem_ios.tbd" "$OUT/"
 rsync -a --exclude='*.md' --exclude='*.txt' --exclude='.*' "$R/rexglue-sdk/thirdparty/simde/simde/" "$OUT/include/simde/"

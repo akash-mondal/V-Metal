@@ -12,12 +12,15 @@
 // game's answers, on the thread that owns the data. Native hashes are joaat of the command names
 // (old-gen); handlers from the registration calls to sub_835253D0.
 
+#include "online_bots.h"
 #include "pc_controls.h"
+#include "touch_prompts.h"
 #include <unordered_map>
 #include <TargetConditionals.h>
 #include <cmath>
 #include "bug_report.h"
 
+#include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/hook.h>
 #include <rex/input/mnk/mnk_input_driver.h>
@@ -40,6 +43,8 @@
 #include <initializer_list>
 #include <string_view>
 #include <thread>
+#include <algorithm>
+#include <mutex>
 #include <filesystem>
 #include <fstream>
 #include "native/paths.h"
@@ -163,8 +168,11 @@ void Store32(uint8_t* base, uint32_t a, uint32_t v) {
 using Handler = void (*)(PPCContext&, uint8_t*);
 uint32_t Call(PPCContext& ctx, uint8_t* base, Handler fn, std::initializer_list<uint32_t> args) {
   const PPCContext saved = ctx;
-  const uint32_t sp = (ctx.r1.u32 - 512) & ~15u;
-  const uint32_t call = sp + 256, argv = sp + 288, result = sp + 352;
+  // The frame ends with room for up to four vectors a command returns by address (+12 how many, +16 where,
+  // +32 the vectors), which the script machine copies to where they belong.
+  const uint32_t sp = (ctx.r1.u32 - 768) & ~15u;
+  const uint32_t call = sp + 256, argv = call + 112, result = call + 240;
+  for (uint32_t k = 0; k < 112; k += 4) Store32(base, call + k, 0);
   Store32(base, call + 0, result);
   Store32(base, call + 4, uint32_t(args.size()));
   Store32(base, call + 8, argv);
@@ -175,6 +183,8 @@ uint32_t Call(PPCContext& ctx, uint8_t* base, Handler fn, std::initializer_list<
   ctx.r3.u64 = call;
   fn(ctx, base);
   const uint32_t r = Load32(base, result);
+  for (i = 0; i < std::min(4u, Load32(base, call + 12)); i++)
+    for (uint32_t w = 0; w < 3; w++) Store32(base, Load32(base, call + 16 + 4 * i) + 4 * w, Load32(base, call + 32 + 16 * i + 4 * w));
   ctx = saved;
   return r;
 }
@@ -435,7 +445,7 @@ enum TouchNative {
   kIsPedRunningMobilePhoneTask, kIsPedInAnyHeli, kIsPedInAnyPlane, kIsHelpMessageBeingDisplayed, kGetEntityModel,
   kIsSpecialAbilityUnlocked, kIsSpecialAbilityEnabled, kIsSpecialAbilityActive, kIsSpecialAbilityMeterFull,
   kGetPedInVehicleSeat, kIsVehicleAttachedToTrailer, kIsScreenFadedOut, kGetCamHeading, kSetCamHeading,
-  kGetCamPitch, kSetCamPitch, kIsPlayerFreeAiming, kTouchNativeCount
+  kGetCamPitch, kSetCamPitch, kIsPlayerFreeAiming, kGetPedParachuteState, kTouchNativeCount
 };
 constexpr const char* kTouchNativeNames[kTouchNativeCount] = {
     "player_id", "is_player_control_on", "is_cutscene_playing", "is_warning_message_active", "is_pause_menu_active",
@@ -443,7 +453,7 @@ constexpr const char* kTouchNativeNames[kTouchNativeCount] = {
     "get_entity_model", "is_special_ability_unlocked", "is_special_ability_enabled", "is_special_ability_active",
     "is_special_ability_meter_full", "get_ped_in_vehicle_seat", "is_vehicle_attached_to_trailer", "is_screen_faded_out",
     "get_gameplay_cam_relative_heading", "set_gameplay_cam_relative_heading", "get_gameplay_cam_relative_pitch",
-    "set_gameplay_cam_relative_pitch", "is_player_free_aiming"};
+    "set_gameplay_cam_relative_pitch", "is_player_free_aiming", "get_ped_parachute_state"};
 uint32_t g_touch_natives[kTouchNativeCount] = {};
 std::atomic<int> g_touch_natives_state{0};  // 0 not started, 1 scanning, 2 done
 
@@ -581,6 +591,7 @@ void UpdateTouchState(PPCContext& ctx, uint8_t* base, uint32_t ped, InputContext
     h.specialReady = !h.specialActive;
   }
   h.helpShown = B(kIsHelpMessageBeingDisplayed, {});
+  gtav::touch_prompts::Update(ctx, base, h.helpShown, int(N(kGetPedParachuteState, {ped})), &h, ped);
   touch::PublishGameState(s);
 }
 
@@ -641,9 +652,61 @@ REX_HOOK_RAW(sub_82CE9CA8) {
                                   std::bit_cast<float>(xyz[2]), heading, int(context));
     }
     if (REXCVAR_GET(gtav_debug_commands)) {
+      // logs/native_ui: menu tests. A host thread reads it every 100 ms, so it works while the game
+      // is paused (native_cmd runs on the script thread, which stops in the pause menu).
+      // "key <hex vk> [ms]" presses a key, "pad <hex XInput buttons> [ms]" a pad button,
+      // "shots <n>" captures frames.
+      static std::once_flag ui_thread;
+      std::call_once(ui_thread, [base] {
+        std::thread([base] {
+          const auto path = gtav::native::ExeDir() / "logs" / "native_ui";
+          for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::error_code ec;
+            if (!std::filesystem::exists(path, ec)) continue;
+            std::string cmd, arg, rest;
+            int ms = 0;
+            {
+              std::ifstream in(path);
+              in >> cmd >> arg >> ms;
+              std::getline(in, rest);
+            }
+            std::filesystem::remove(path, ec);
+            const uint32_t value = uint32_t(std::strtoul(arg.c_str(), nullptr, 16));
+            REXLOG_INFO("[controls] ui command '{} {} {}'", cmd, arg, ms);
+            if (cmd == "key") {
+              rex::input::mnk::InjectFocus(true);
+              rex::input::mnk::InjectKey(uint16_t(value), true);
+              std::this_thread::sleep_for(std::chrono::milliseconds(ms ? ms : 150));
+              rex::input::mnk::InjectKey(uint16_t(value), false);
+            } else if (cmd == "pad") {
+              gtav::native::touch::DebugPress(value, ms ? ms : 200);
+            } else if (cmd == "vpad") {  // "vpad <hex pad bits> <ms> <lx> <ly> <rx> <ry> <lt> <rt>": the touch controls' pad, -1..1
+              PGPadState pad{};
+              pad.buttons = value;
+              std::istringstream(rest) >> pad.leftX >> pad.leftY >> pad.rightX >> pad.rightY >> pad.leftTrigger >> pad.rightTrigger;
+              gtav::native::touch::DebugPad(pad, ms ? ms : 200);
+            } else if (cmd == "prompts") {  // what the touch controls are told
+              std::string text;
+              const auto add = [&](const char* what, const std::vector<PGPrompt>& list) {
+                text += fmt::format(" {}:", what);
+                for (const PGPrompt& p : list) text += fmt::format(" [{} {} '{}']", p.icon, p.icon2, p.text);
+              };
+              add("list", gtav::touch_prompts::Buttons(VMPauseMenuActive()));
+              add("help", gtav::touch_prompts::HelpButtons());
+              const PGWork w = gtav::touch_prompts::Work();
+              REXLOG_INFO("[touch] menu {} {}", VMPauseMenuActive(), gtav::touch_prompts::Lists());
+              REXLOG_INFO("[touch] prompts{} work {} step {} values {:.3f} {:.3f} {:.3f} {:.3f} {:.3f} {:.3f}", text, w.kind, w.step,
+                          w.value[0], w.value[1], w.value[2], w.value[3], w.value[4], w.value[5]);
+            } else if (cmd == "shots") {
+              gtav::native::ShotBurst(std::max(1, std::atoi(arg.c_str())));
+            }
+          }
+        }).detach();
+      });
       static auto next = now;
       if (now >= next) {
-        next = now + std::chrono::seconds(1);
+        next = now + std::chrono::milliseconds(20);
         const auto path = gtav::native::ExeDir() / "logs" / "native_cmd";
         std::error_code ec;
         if (std::filesystem::exists(path, ec)) {
@@ -677,6 +740,15 @@ REX_HOOK_RAW(sub_82CE9CA8) {
               REXLOG_INFO("[controls] debug thread {} at {:08X}:{}", arg, t, words);
             }
           }
+          if (cmd == "speed") {  // the game's clock, so that a test takes less time
+            rex::chrono::Clock::set_guest_time_scalar(std::clamp(std::atof(arg.c_str()), 0.5, 4.0));
+            REXLOG_INFO("[controls] debug speed {}", rex::chrono::Clock::guest_time_scalar());
+          }
+          if (cmd == "bots") REXLOG_INFO("[controls] debug bots: {}", gtav::online::bots::Describe(ctx, base));
+          if (cmd == "entities") REXLOG_INFO("[controls] debug entities:{}", gtav::online::bots::g_entities_text);
+          if (cmd == "swap") gtav::online::bots::g_swap_asked = std::atoi(arg.c_str());  // whose body, 0 = the player's
+          if (cmd == "wheel") gtav::online::bots::g_wheel_shown = std::atoi(arg.c_str());  // -1 off, 0 shown, 1-4 a place chosen
+          if (cmd == "things") REXLOG_INFO("[controls] debug things: {}", gtav::online::bots::g_things_text);
           if (cmd == "scripts") {  // every script thread: id, program hash, state, ip (stuck-script checks)
             const uint32_t table = Load32(base, 0x83DDD928), count = Load32(base, 0x83DDD928 + 4) >> 16;
             std::string line;
@@ -715,7 +787,7 @@ REX_HOOK_RAW(sub_82CE9CA8) {
           if (cmd == "words") {  // "words <hex address>": 64 words there
             const uint32_t at = uint32_t(std::strtoul(arg.c_str(), nullptr, 16));
             std::string words;
-            for (uint32_t o = 0; o < 256; o += 4) words += fmt::format(" {:08X}", Load32(base, at + o));
+            for (uint32_t o = 0; o < 256 && at >= 0x40000000u; o += 4) words += fmt::format(" {:08X}", Load32(base, at + o));
             REXLOG_INFO("[controls] debug words {}:{}", arg, words);
           }
           if (cmd == "dumpscript") {  // "dumpscript <program>": its code, natives, statics, strings
@@ -819,6 +891,52 @@ REX_HOOK_RAW(sub_82CE9CA8) {
 
           if (cmd == "ammo")  // carbine rifle rounds left (did scripted firing shoot?)
             REXLOG_INFO("[controls] debug ammo: {}", Call(ctx, base, sub_82D574F8, {ped, Joaat("WEAPON_CARBINERIFLE")}));
+          // "fell <x> <y> <z> <radius>": the people within radius of a place (nearest 20 to the
+          // player), but the player, are taken down (online job tests: targets, waves).
+          if (cmd == "fell") {
+            static const uint32_t nearby = NativeByName(base, "get_ped_nearby_peds");
+            static const uint32_t set_health = NativeByName(base, "set_entity_health");
+            static const uint32_t dead = NativeByName(base, "is_entity_dead");
+            float at[4] = {std::strtof(arg.c_str(), nullptr), 0, 0, 5};
+            std::istringstream words(rest);
+            words >> at[1] >> at[2] >> at[3];
+            const uint32_t list = ScratchString(ctx, base, std::string(4 * 21, ' '));
+            for (uint32_t i = 0; i < 21; i++) Store32(base, list + 4 * i, i ? 0 : 20);  // [0]: its size
+            int down = 0, seen = 0;
+            if (nearby && set_health && dead) {
+              Call(ctx, base, At(base, nearby), {ped, list, uint32_t(-1)});
+              for (uint32_t i = 1; i <= 20; i++) {
+                const uint32_t who = Load32(base, list + 4 * i);
+                if (!who || who == ped || Call(ctx, base, At(base, dead), {who})) continue;
+                uint32_t xyz[3];
+                CallVector(ctx, base, sub_82C9ADD8, {who, 1}, xyz);
+                float d2 = 0;
+                for (int k = 0; k < 3; k++) d2 += (std::bit_cast<float>(xyz[k]) - at[k]) * (std::bit_cast<float>(xyz[k]) - at[k]);
+                seen++;
+                if (d2 > at[3] * at[3]) continue;
+                Call(ctx, base, At(base, set_health), {who, 0});
+                down++;
+              }
+            }
+            REXLOG_INFO("[controls] debug fell: {} of {} alive nearby", down, seen);
+          }
+          if (cmd == "blips") {  // "blips": map markers with their place (online job tests), mission ones first
+            static const uint32_t first = NativeByName(base, "get_first_blip_info_id");
+            static const uint32_t next = NativeByName(base, "get_next_blip_info_id");
+            static const uint32_t coords = NativeByName(base, "get_blip_info_id_coord");
+            static const uint32_t colour = NativeByName(base, "get_blip_colour");
+            std::string text;
+            int count = 0;
+            for (uint32_t sprite = 0; sprite < 500 && first && next && coords && colour; sprite++)
+              for (uint32_t b = Call(ctx, base, At(base, first), {sprite}); b && count < 200;
+                   b = Call(ctx, base, At(base, next), {sprite}), count++) {
+                uint32_t xyz[3];
+                CallVector(ctx, base, At(base, coords), {b}, xyz);
+                text += fmt::format(" {}/{}:{:.1f},{:.1f},{:.1f}", sprite, Call(ctx, base, At(base, colour), {b}),
+                                    std::bit_cast<float>(xyz[0]), std::bit_cast<float>(xyz[1]), std::bit_cast<float>(xyz[2]));
+              }
+            REXLOG_INFO("[controls] debug blips (sprite/colour:place) {}:{}", count, text);
+          }
           if (cmd == "epos") {  // "epos <hex entity>": an entity's position and heading
             const uint32_t e = uint32_t(std::strtoul(arg.c_str(), nullptr, 16));
             uint32_t xyz[3];
@@ -875,11 +993,15 @@ REX_HOOK_RAW(sub_82CE9CA8) {
             REXLOG_INFO("[touch] debug swipe {} {} for {} frames", g_swipe_test[0], g_swipe_test[1], g_swipe_test_frames);
           }
           if (cmd == "native") {
-            const uint32_t fn = NativeByName(base, arg);
+            const uint32_t at = uint32_t(std::strtoul(arg.c_str(), nullptr, 16));  // or its address
+            const uint32_t fn = arg.size() == 8 && at >> 24 == 0x82 ? at : NativeByName(base, arg);
             std::vector<uint32_t> args;
             std::istringstream words(rest);
+            uint32_t out = 0;  // "out": a scratch word for an output pointer, logged after the call
+            std::vector<uint32_t> outs;
             for (std::string w; words >> w;) {
-              if (w == "ped") args.push_back(ped);
+              if (w == "out") args.push_back(out = ScratchString(ctx, base, std::string(15, ' '))), outs.push_back(out);
+              else if (w == "ped") args.push_back(ped);
               else if (w.rfind("s:", 0) == 0) args.push_back(ScratchString(ctx, base, w.substr(2)));  // one string arg
               else if (w.rfind("h:", 0) == 0) args.push_back(Joaat(w.substr(2)));  // a name's hash
               else if (w == "veh") args.push_back(Call(ctx, base, sub_82D0C510, {ped, 0}));
@@ -889,16 +1011,22 @@ REX_HOOK_RAW(sub_82CE9CA8) {
             uint32_t r = 0;
             if (fn) {
               const Handler h = At(base, fn);
+              std::array<uint32_t, 16> a{};
+              std::copy_n(args.begin(), std::min<size_t>(args.size(), 16), a.begin());
               switch (args.size()) {
                 case 0: r = Call(ctx, base, h, {}); break;
                 case 1: r = Call(ctx, base, h, {args[0]}); break;
                 case 2: r = Call(ctx, base, h, {args[0], args[1]}); break;
                 case 3: r = Call(ctx, base, h, {args[0], args[1], args[2]}); break;
                 case 4: r = Call(ctx, base, h, {args[0], args[1], args[2], args[3]}); break;
-                default: r = Call(ctx, base, h, {args[0], args[1], args[2], args[3], args[4], args.size() > 5 ? args[5] : 0, args.size() > 6 ? args[6] : 0, args.size() > 7 ? args[7] : 0}); break;
+                default: r = Call(ctx, base, h, {a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]}); break;
               }
             }
-            REXLOG_INFO("[controls] debug native {} at {:08X}: {} args -> {:08X}", arg, fn, args.size(), r);
+            std::string all;
+            for (uint32_t o : outs)
+              for (uint32_t k = 0; k < 16; k += 4) all += fmt::format(" {:08X}", Load32(base, o + k));
+            REXLOG_INFO("[controls] debug native {} at {:08X}: {} args -> {:08X}{}", arg, fn, args.size(), r,
+                        out ? fmt::format(" (out {:08X} all{})", Load32(base, out), all) : std::string());
           }
           // "snapdump <pitch> [frames]": camera pitch snapped (relative), and a frame dump of the
           // next frames (default 3, ~330 MB each) from the guest frame after it (water glitch tests).

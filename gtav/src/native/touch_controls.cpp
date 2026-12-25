@@ -7,6 +7,8 @@
 //    them, the D-pad upper left, Back/Start top centre.
 #include "touch_controls.h"
 
+#include "../touch_prompts.h"
+
 #include "menu.h"
 #include "renderer.h"
 #include "safe_read.h"
@@ -28,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -397,6 +400,14 @@ void DebugPress(uint32_t buttons, int ms) {
   g_packet.fetch_add(1);
 }
 
+void DebugPad(const PGPadState& state, int ms) {
+  PGUpdateVirtualPad(state);
+  std::thread([ms] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    PGUpdateVirtualPad({});
+  }).detach();
+}
+
 std::unique_ptr<rex::input::InputDriver> CreateDriver() { return std::make_unique<TouchDriver>(); }
 
 bool NativeControlsActive() { return g_native.load(); }
@@ -525,9 +536,21 @@ PGControlHints PGReadControlHints(uint32_t) {
   std::lock_guard lock(g_native_mutex);
   return g_state.hints;
 }
-// Script input polls: not tracked on this game yet, so the mission-specific buttons stay hidden.
-int PGInputPolledWithin(int, double) { return 0; }
-int PGInputReadWithin(int, double) { return 0; }
+// The controls know inputs by the PC game's numbers, which are a few higher from the menus' on.
+static int InputHere(int pc) {
+  if (pc == 75) return 70;  // leaving a vehicle
+  return pc >= 218 && pc <= 235 ? pc - 30 : pc >= 201 && pc <= 210 ? pc - 24 : pc >= 187 && pc <= 199 ? pc - 23 : pc;
+}
+int PGInputPolledWithin(int action, double ms) { return gtav::touch_prompts::SinceRead(InputHere(action), false) < ms; }
+int PGInputReadWithin(int action, double ms) { return gtav::touch_prompts::SinceRead(InputHere(action), true) < ms; }
+static int CopyPrompts(const std::vector<PGPrompt>& from, PGPrompt* out, int max) {
+  const int n = std::min(int(from.size()), max);
+  std::copy_n(from.begin(), n, out);
+  return n;
+}
+int PGReadPrompts(PGPrompt* out, int max) { return CopyPrompts(gtav::touch_prompts::Buttons(VMPauseMenuActive()), out, max); }
+int PGReadHelpPrompts(PGPrompt* out, int max) { return CopyPrompts(gtav::touch_prompts::HelpButtons(), out, max); }
+PGWork PGReadWork(void) { return gtav::touch_prompts::Work(); }
 void PGQueueCameraSwipe(float x, float y) {
   if (!std::isfinite(x) || !std::isfinite(y)) return;
   g_swipe_x.fetch_add(int32_t(std::lround(std::clamp(x, -1000.0f, 1000.0f) * kSwipeScale)));

@@ -4,6 +4,8 @@
 // handful of runtime services the SDK's generated prefix header calls inline are exported here as
 // plain C functions. Each one does what the matching macro in the SDK's gtav_pch.h does.
 
+#include <dlfcn.h>
+#include <execinfo.h>
 #include <rex/chrono/clock.h>
 #include <rex/image_info.h>
 #include <rex/logging.h>
@@ -91,6 +93,14 @@ GTAVFS_EXPORT void gtavfs_trap(PPCContext* ctx, uint8_t* base, uint16_t trap_typ
     case 0:
     case 22:
       REXCPU_WARN("tw/td trap hit (type {})", trap_type);
+      {  // where from
+        void* at[14];
+        const int n = backtrace(at, 14);
+        std::string where;
+        for (int i = 1; i < n; i++)
+          if (Dl_info info; dladdr(at[i], &info) && info.dli_sname) where += std::string(" ") + info.dli_sname;
+        REXCPU_WARN("  trap r3 {:08X} r4 {:08X}:{}", ctx->r3.u32, ctx->r4.u32, where);
+      }
       break;
     case 25:
       break;

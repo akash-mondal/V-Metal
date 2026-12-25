@@ -43,7 +43,14 @@ enum ControlStyle {
         "script_lt": "lt.button.roundedtop.horizontal.fill", "script_rt": "rt.button.roundedtop.horizontal.fill",
         "script_y": "y.circle.fill", "script_x": "x.circle.fill", "script_a": "a.circle.fill", "script_b": "b.circle.fill",
         "script_ls": "l.joystick.press.down.fill", "script_rs": "r.joystick.press.down.fill",
+        "tap": "hand.tap.fill", "own_action": "figure.wave", "seat": "carseat.right.fill", "join_team": "person.2.fill", "mask": "theatermasks.fill",
         "script_pad_up": "dpad.up.fill", "script_pad_down": "dpad.down.fill", "script_pad_left": "dpad.left.fill"]
+    /// The icon of that name, to be tinted: one of icons/, else an SF Symbol.
+    static func image(_ name: String) -> UIImage? {
+        let bold = UIImage.SymbolConfiguration(weight: .bold)
+        return (UIImage(named: "icon_" + name) ?? UIImage(systemName: fallbackSymbol[name] ?? "circle", withConfiguration: bold)
+            ?? UIImage(systemName: olderSymbol[name] ?? "circle", withConfiguration: bold))?.withRenderingMode(.alwaysTemplate)
+    }
     /// A short label drawn like a symbol, for buttons no SF Symbol fits ("LT+RT").
     static func textIcon(_ text: String) -> UIImage {
         let font = UIFont.systemFont(ofSize: 15, weight: .heavy)
@@ -121,10 +128,7 @@ final class ControlButton: UIView {
                 ?? UIImage(systemName: "circle", withConfiguration: UIImage.SymbolConfiguration(weight: .bold)))?.withRenderingMode(.alwaysTemplate)
             return
         }
-        let image = iconName.hasPrefix("text:") ? ControlStyle.textIcon(String(iconName.dropFirst(5))) : UIImage(named: "icon_" + iconName)
-            ?? UIImage(systemName: ControlStyle.fallbackSymbol[iconName] ?? "circle", withConfiguration: UIImage.SymbolConfiguration(weight: .bold))
-            ?? UIImage(systemName: ControlStyle.olderSymbol[iconName] ?? "circle", withConfiguration: UIImage.SymbolConfiguration(weight: .bold))
-        icon.image = image?.withRenderingMode(.alwaysTemplate)
+        icon.image = iconName.hasPrefix("text:") ? ControlStyle.textIcon(String(iconName.dropFirst(5))) : ControlStyle.image(iconName)
     }
 
     private var cornerRadius: CGFloat { isPedal ? 18 : bounds.width / 2 }
@@ -390,6 +394,23 @@ final class TouchControlsView: UIView {
     private var gamePaused = false
     private var promptActive = false
     /// Story mode only: the character switch button.
+    /// Online, D-pad down lists the players; held, it is still the character wheel.
+    var online = false { didSet {
+        guard online != oldValue else { return }
+        updateSwitcher()
+        updateVisibility()
+    } }
+    /// In a job done together the wheel is there online, too, with the crew on it.
+    var crew = false { didSet { if crew != oldValue { updateSwitcher() } } }
+    private func updateSwitcher() {
+        let players = online && !crew
+        switcher.setIcon(players ? "players" : "switch_character")
+        switcher.accessibilityLabel = players ? AppLanguage.choose("Players") : AppLanguage.choose("Switch character")
+    }
+    /// A screen before a job that lets the player show their own action (the team, the bets).
+    var showsOff = false { didSet { if showsOff != oldValue { updateVisibility() } } }
+    /// The row of the team screen that is picked changes with left and right.
+    var rowChanges = false { didSet { left.active = rowChanges; right.active = rowChanges } }
     var characterSwitchEnabled = false { didSet { if characterSwitchEnabled != oldValue { updateVisibility() } } }
     private var pedalClock: Double = 0
     #if targetEnvironment(simulator) || targetEnvironment(macCatalyst)
@@ -413,6 +434,10 @@ final class TouchControlsView: UIView {
     private let crouch = ControlButton("crouch", icon: "crouch", label: AppLanguage.choose("Stealth"))
     private let switcher = ControlButton("switchCharacter", icon: "switch_character", label: AppLanguage.choose("Switch character"))
     private let special = ControlButton("special", icon: "special_ability", label: AppLanguage.choose("Special ability"))
+    /// Online: both sticks clicked, for as long as it is held (the gesture picked in the interaction menu).
+    private let ownAction = ControlButton("ownAction", icon: "own_action", label: AppLanguage.choose("Own action"))
+    /// To or from the gun of the vehicle; the game says when, and which button does it.
+    private let seat = ControlButton("seat", icon: "seat", label: AppLanguage.choose("Change seat"))
     private let interact = ControlButton("interact", icon: "interact", label: AppLanguage.choose("Interact"))
     private let detonate = ControlButton("detonate", icon: "detonate", label: AppLanguage.choose("Detonate sticky bombs"))
     private let zoomIn = ControlButton("zoomIn", icon: "zoom_in", label: AppLanguage.choose("Zoom in"))
@@ -502,6 +527,7 @@ final class TouchControlsView: UIView {
     private struct MissionButton {
         let input: Int32; let button: ControlButton; let pad: PadButtons?; let trigger: Int; var menuInput: Int32? = nil; var helpOnly = false; var also: [Int32] = []
         var inputs: [Int32] { [input] + (menuInput.map { [$0] } ?? []) + also }
+        var bits: PadButtons { pad ?? (trigger == 1 ? .l2 : .r2) }
     }
     private lazy var missionButtons: [MissionButton] = [
         MissionButton(input: 226, button: ControlButton("script_lb", icon: "script_lb", label: AppLanguage.choose("LB")), pad: .l1, trigger: 0, menuInput: 205),
@@ -606,13 +632,13 @@ final class TouchControlsView: UIView {
         if both { covered.formUnion([228, 229]) }
         let help = helpAsked
         let asked = { (m: MissionButton) in m.helpOnly ? help.contains(m.input) : m.inputs.contains { self.recentMission.contains($0) && !covered.contains($0) } }
-        return (both ? [bothTriggers] : []) + missionButtons.filter { asked($0) && !covered.contains($0.input) }.map(\.button)
+        return (both ? [bothTriggers] : []) + missionButtons.filter { asked($0) && !covered.contains($0.input) && !worded.contains($0.bits) }.map(\.button)
     }
     private let tabLeft = ControlButton("tabLeft", icon: "tab_left", label: AppLanguage.choose("Previous tab"))
     private let tabRight = ControlButton("tabRight", icon: "tab_right", label: AppLanguage.choose("Next tab"))
 
     private var allButtons: [ControlButton] {
-        missionButtons.map(\.button) + [fire, aim, leftFire, jump, sprint, enter, weapons, reload, cover, crouch, switcher, special, interact, detonate, zoomIn, zoomOut,
+        missionButtons.map(\.button) + [fire, aim, leftFire, jump, sprint, enter, weapons, reload, cover, crouch, switcher, special, ownAction, seat, interact, detonate, zoomIn, zoomOut,
          weaponPrev, weaponNext, gas, brake, handbrake, bikeJump, steerLeft, steerRight, driveBy, driveAim, duck, horn, lookBack,
          vehicleWeapon, towHook, towArmUp, towArmDown, roof, detachTrailer, dive, surface, airFire, gear, throttleUp, throttleDown, yawLeft, yawRight, camera, phone, pause, settings, mods, lights, radio, nextSong,
          up, down, left, right, accept, back, phoneOption, taxiHurry, taxiStop, tabLeft, tabRight, promptOption, bothTriggers] + modButtons.map(\.button)
@@ -686,6 +712,8 @@ final class TouchControlsView: UIView {
             "zoomOut": AppLanguage.choose("Zoom out"),
             "zoomIn": AppLanguage.choose("Zoom in"),
             "special": AppLanguage.choose("Special ability"),
+            "ownAction": AppLanguage.choose("Own action"),
+            "seat": AppLanguage.choose("Change seat"),
             "camera": AppLanguage.choose("Change camera"),
             "phone": AppLanguage.choose("Phone"),
             "pause": AppLanguage.choose("Pause menu"),
@@ -716,6 +744,28 @@ final class TouchControlsView: UIView {
     }
 
     private var visible: [ControlButton] = []
+
+    // V Metal: WorkView lies over these controls and shows what the game asks for in its own words.
+    /// Only the pause and settings buttons are left: there is nothing to play now.
+    var yields = false { didSet { if yields != oldValue { reset(publish: false); updateVisibility() } } }
+    /// Buttons WorkView shows with words: no situational button of the same input beside them.
+    var worded = PadButtons() { didSet { if worded != oldValue { updateVisibility() } } }
+    /// The buttons the controls on screen now have (not the situational ones).
+    var covered: PadButtons {
+        let buttons: PadButtons
+        if (promptActive || scriptMenu) && context != .menu && !phoneDock { return [.a, .b, .x, .up, .down, .left, .right, .select, .start] }
+        if rides { return [.r2, .l2, .x, .y, .r3, .up, .select, .start] }
+        switch context {
+        case .menu: buttons = [.a, .b, .l1, .r1, .up, .down, .left, .right]
+        case .onFoot: buttons = [.r2, .l2, .x, .y, .l1, .b, .r1, .l3, .down]
+        case .car, .boat: buttons = [.r2, .l2, .r1, .y, .l1, .a, .l3, .r3, .x]
+        case .bike: buttons = [.r2, .l2, .r1, .y, .l1, .a, .l3, .r3]
+        case .bicycle: buttons = [.r2, .l2, .r1, .y, .a, .r3]
+        case .sub: buttons = [.r2, .l2, .y, .a, .x, .r3]
+        case .heli, .plane: buttons = [.r2, .l2, .l1, .r1, .a, .y, .l3]
+        }
+        return buttons.union([.up, .select, .start])
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -754,6 +804,7 @@ final class TouchControlsView: UIView {
             let ownMods = padScheme && modsActive && context != .menu ? modButtons.filter { modButtonShows($0.spec) }.map(\.button) : []
             return (modsActive ? [settings, mods] : [settings]) + ownMods
         }
+        if yields && !editing { return [pause, settings] }
         var list = baseVisible()
         if (modsActive || editing) && list.contains(settings) { list.append(mods) }
         if !editing { list += shownMissionButtons(besides: list) }
@@ -768,12 +819,14 @@ final class TouchControlsView: UIView {
         if (modsActive && playing) || (editing && context != .menu) { list += modButtons.filter { modButtonShows($0.spec) }.map(\.button) }
         // In the layout editor every situational button shows, so it can be placed.
         if editing && !context.flying {
-            list += context == .onFoot ? [special, interact, detonate, zoomIn, zoomOut, weaponPrev, weaponNext, leftFire] : [special, interact, detonate, towHook, towArmUp, towArmDown, roof]
+            list.append(online ? ownAction : special)
+            list += context == .onFoot ? [interact, detonate, zoomIn, zoomOut, weaponPrev, weaponNext, leftFire] : [seat, interact, detonate, towHook, towArmUp, towArmDown, roof]
             return list
         }
         // Situational buttons, shown only while they do something (engine state, PGReadControlHints).
         if playing && !context.flying {
             if hints.specialShown && !aimActive { list.append(special) }
+            else if online && !aimActive { list.append(ownAction) }
             if hints.canDetonate || hints.helpDetonate { list.append(detonate) }
             // "Press D-pad right to ..." prompts come in vehicles too (Los Santos Customs, garages).
             if asksInteract && !aimActive { list.append(interact) }
@@ -785,11 +838,18 @@ final class TouchControlsView: UIView {
             if context == .car && ControlStyle.convertibles.contains(hints.vehicleModel) { list.append(roof) }
             if context == .car && hints.trailerAttached { list.append(detachTrailer) }
         }
+        if playing && !worded.isEmpty { list.removeAll { ($0 === interact && worded.contains(.right)) || ($0 === detonate && worded.contains(.left)) } }
         // In aircraft too: Eye in the Sky's "Press ~INPUT_SCRIPT_PAD_RIGHT~ to toggle the thermal vision mode" comes with
         // player control on in the police helicopter, whose layout had no Interact, and the mission waits for thermal
         // vision before it goes on (GTA-163).
-        if playing && context.flying && asksInteract { list.append(interact) }
-        if playing && context == .heli && ControlStyle.cargobobs.contains(hints.vehicleModel) { list.append(towHook) }
+        if playing && context.flying && asksInteract && !worded.contains(.right) { list.append(interact) }
+        if playing && context == .heli && !rides && ControlStyle.cargobobs.contains(hints.vehicleModel) { list.append(towHook) }
+        if playing && context != .onFoot && hints.seatIcon != 0 { list.append(seat) }
+        if context == .menu && !editing {
+            // WorkView has these with words on them.
+            list.removeAll { ($0 === accept && worded.contains(.a)) || ($0 === back && worded.contains(.b)) || ($0 === tabLeft && worded.contains(.l1)) || ($0 === tabRight && worded.contains(.r1)) }
+            if showsOff { list.append(ownAction) }
+        }
         if playing && context.driving && hints.selfRadioPlaying { list.append(nextSong) }
         return list
     }
@@ -799,7 +859,7 @@ final class TouchControlsView: UIView {
         let changed = next.helpShown != hints.helpShown || next.specialShown != hints.specialShown || next.canDetonate != hints.canDetonate || next.helpContext != hints.helpContext
             || next.contextPrompt != hints.contextPrompt || next.helpDetonate != hints.helpDetonate
             || next.vehicleModel != hints.vehicleModel || next.passenger != hints.passenger || next.taxiMenu != hints.taxiMenu || next.phoneBrowser != hints.phoneBrowser
-            || next.pedModel != hints.pedModel || next.trailerAttached != hints.trailerAttached || next.selfRadioPlaying != hints.selfRadioPlaying
+            || next.pedModel != hints.pedModel || next.seatIcon != hints.seatIcon || next.trailerAttached != hints.trailerAttached || next.selfRadioPlaying != hints.selfRadioPlaying
         if changed || next.specialReady != hints.specialReady || next.specialActive != hints.specialActive || next.radioWheelOpen != hints.radioWheelOpen {
             hintsChanged?("Control hints: special \(next.specialShown ? (next.specialActive ? "active" : next.specialReady ? "ready" : "charging") : "none") \(Int(next.specialFill * 100))%, detonate \(next.canDetonate), help \(next.helpShown ? (next.helpContext ? "asks for interact" : "shown") : "none")\(next.contextPrompt ? ", context prompt waiting" : ""), radio wheel \(next.radioWheelOpen ? "open" : "closed"), vehicle model 0x\(String(next.vehicleModel, radix: 16))")
         }
@@ -813,6 +873,7 @@ final class TouchControlsView: UIView {
     private var asksInteract: Bool { hints.helpContext || hints.contextPrompt }
     /// A taxi ride with the destination menu (the taxiservice script runs, the player is a passenger).
     private var taxiRide: Bool { hints.passenger && hints.taxiMenu && hints.vehicleModel == ControlStyle.taxi }
+    private var rides: Bool { hints.passenger && !hints.taxiMenu && context != .onFoot && context != .menu }
     private func baseVisible() -> [ControlButton] {
         let utility: [ControlButton] = context.driving ? [radio, lights, camera, phone, pause, settings] : [camera, phone, pause, settings]
         let steering: [ControlButton] = GameSettings.shared.steeringButtons ? [steerLeft, steerRight] : []
@@ -849,6 +910,8 @@ final class TouchControlsView: UIView {
         if taxiRide && !editing {
             return [camera, phone, pause, settings, radio, left, right, accept, taxiHurry, taxiStop, enter, lookBack]
         }
+        // Next to the driver: the triggers are the passenger's own gun, the rest is the driver's.
+        if rides && !editing { return [camera, phone, pause, settings, gas, brake, vehicleWeapon, enter, lookBack] }
         switch context {
         case .onFoot:
             return aimActive ? utility + [fire, aim, enter, weapons, reload, cover, leftFire]
@@ -954,7 +1017,8 @@ final class TouchControlsView: UIView {
         }
         weapons.setIcon("weapons")
         enter.accessibilityLabel = context == .onFoot ? AppLanguage.choose("Enter vehicle") : context.flying ? AppLanguage.choose("Hold to exit aircraft") : AppLanguage.choose("Exit vehicle")
-        gas.setIcon(context == .bicycle ? "pedal" : "gas")
+        gas.setIcon(rides ? "fire" : context == .bicycle ? "pedal" : "gas")
+        brake.setIcon(rides ? "aim" : "brake")
         setNeedsLayout()
     }
 
@@ -971,17 +1035,7 @@ final class TouchControlsView: UIView {
         /// A point in the whole safe area: the top bar, the menu tabs and the player's own layout.
         func point(_ fx: CGFloat, _ fy: CGFloat) -> CGPoint { CGPoint(x: safe.minX + fx * safe.width, y: safe.minY + fy * safe.height) }
         /// A point where the thumbs reach (thumbArea): the default places of the play controls.
-        /// V Metal: the right thumb's controls packed toward the right edge (their distance from it, past the
-        /// first 40 points, times `pack`), so the middle of the screen stays clear to see the game.
-        let pack: CGFloat = 0.62
-        func thumb(_ fx: CGFloat, _ fy: CGFloat) -> CGPoint {
-            var x = thumbs.minX + fx * thumbs.width
-            if fx > 0.5 {
-                let fromEdge = thumbs.maxX - x
-                if fromEdge > 40 { x = thumbs.maxX - (40 + (fromEdge - 40) * pack) }
-            }
-            return CGPoint(x: x, y: thumbs.minY + fy * thumbs.height)
-        }
+        func thumb(_ fx: CGFloat, _ fy: CGFloat) -> CGPoint { Self.thumbPoint(fx, fy, in: thumbs) }
         func place(_ button: ControlButton, _ fx: CGFloat, _ fy: CGFloat, _ size: CGFloat, whole: Bool = false) {
             let d = max(44, size * scale)
             button.bounds.size = CGSize(width: d, height: d)
@@ -1022,6 +1076,8 @@ final class TouchControlsView: UIView {
         place(leftFire, 0.10, 0.36, 58)
         place(switcher, 0.955, 0.295, 46)
         place(special, 0.86, 0.24, 48)
+        if context == .menu { place(ownAction, 0.765, 0.56, 50) } else { place(ownAction, 0.86, 0.24, 48) }   // online there is no special ability
+        place(seat, 0.555, 0.64, 48)
         place(interact, 0.60, 0.38, 52)
         place(detonate, 0.52, 0.68, 48)
         place(zoomIn, 0.66, 0.24, 44)
@@ -1110,6 +1166,17 @@ final class TouchControlsView: UIView {
         guard phone, safe.height > reach + 20 else { return safe }
         return CGRect(x: safe.minX, y: safe.maxY - reach, width: safe.width, height: reach)
     }
+    /// V Metal: the right thumb's controls are packed toward the right edge (their distance from it, past the
+    /// first 40 points, times `pack`), so the middle of the screen stays clear to see the game.
+    static func thumbPoint(_ fx: CGFloat, _ fy: CGFloat, in thumbs: CGRect) -> CGPoint {
+        let pack: CGFloat = 0.62
+        var x = thumbs.minX + fx * thumbs.width
+        if fx > 0.5 {
+            let fromEdge = thumbs.maxX - x
+            if fromEdge > 40 { x = thumbs.maxX - (40 + (fromEdge - 40) * pack) }
+        }
+        return CGPoint(x: x, y: thumbs.minY + fy * thumbs.height)
+    }
     private var phoneScreen: Bool {
         #if targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains("--test-window") { return true }   // the Duo's sizes on a bigger simulator
@@ -1148,7 +1215,7 @@ final class TouchControlsView: UIView {
     }
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        if isHidden { return nil }
+        if isHidden || (yields && !editing && button(at: point) == nil) { return nil }
         // Controller only: just the shown buttons take touches (GTA-146).
         return controllerOnly && !editing && button(at: point) == nil ? nil : self
     }
@@ -1271,10 +1338,9 @@ final class TouchControlsView: UIView {
             DispatchQueue.main.async { self.openSettings?() }
         case mods:
             DispatchQueue.main.async { self.openMods?() }
-        case vehicleWeapon where context.flying:
-            // INPUT_VEH_FLY_SELECT_NEXT_WEAPON shares D-pad left with the radio (a tap changes the
-            // station), so the weapon is switched directly instead.
-            PGNextAircraftWeapon()
+        case vehicleWeapon where context.flying && !rides:
+            // V Metal: a tap of D-pad left, as the keyboard's "next aircraft weapon" sends it.
+            pulse(.left, for: 0.1)
         case roof:
             // INPUT_VEH_ROOF is D-pad right held (a short press is the headlights).
             pulse(.right, for: 0.8)
@@ -1644,6 +1710,13 @@ final class TouchControlsView: UIView {
             }
         case .heli, .plane:
             state.leftX = Float(moveStick.value.x); state.leftY = Float(moveStick.value.y)
+            // Not the pilot: a gun of the aircraft or their own, aimed and fired with the triggers as in a car.
+            if rides {
+                if gas.pressed { state.rightTrigger = 1 }
+                if brake.pressed { state.leftTrigger = 1 }
+                if vehicleWeapon.pressed { held.insert(.x) }
+                if lookBack.pressed { held.insert(.r3) }
+            }
             // GTA V's controller flight: RT throttle up / climb, LT down / descend, LB/RB rudder.
             if throttleUp.pressed { state.rightTrigger = 1 }
             if throttleDown.pressed { state.leftTrigger = 1 }
@@ -1681,6 +1754,8 @@ final class TouchControlsView: UIView {
             state.rightX = length > 24 ? Float(d.x / length) : 0
             state.rightY = length > 24 ? Float(-d.y / length) : 0
         }
+        if ownAction.pressed { held.formUnion([.l3, .r3]) }
+        if seat.pressed { held.formUnion(WorkView.button(for: hints.seatIcon) ?? .a) }
         if camera.pressed { held.insert(.select) }
         if pause.pressed { held.insert(.start) }
         advanceFullMap(CACurrentMediaTime())

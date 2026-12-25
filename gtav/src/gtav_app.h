@@ -11,6 +11,8 @@
 #include "native/controls.h"
 #include "pc_controls.h"
 #include "bug_report.h"
+#include "online_local.h"
+#include "touch_prompts.h"
 #include "native/touch_controls.h"
 #include <rex/system/kernel_state.h>
 #include <rex/ui/presenter.h>
@@ -73,6 +75,10 @@ class GtavApp : public rex::ReXApp {
   // Used to rescan the patched code for entry points the analyzer misses.
   void OnPostLoadXexImage() override {
     ApplyWidescreen();
+    gtav::online::ApplyImagePatches();
+    gtav::online::ForgetDownloads(cache_root());
+    gtav::online::StartServer(user_data_root());
+    gtav::touch_prompts::Install();
     const char* path = std::getenv("GTAV_DUMP_IMAGE");
     if (!path) return;
     auto* image = REX_KERNEL_MEMORY()->TranslateVirtual(0x82000000);
@@ -162,13 +168,19 @@ class GtavApp : public rex::ReXApp {
       }
     }).detach();
   }
-  void OnShutdown() override { shutting_down_ = true; }
+  void OnShutdown() override {
+    shutting_down_ = true;
+    gtav::online::StopServer();
+  }
 #if defined(__APPLE__) && TARGET_OS_IPHONE
   // iPhone release: the game data is installed on the phone by the setup screen (ios_setup.h) into
   // Documents/data, the Mac install's layout. A dev build passes its own roots in args.txt.
   std::optional<rex::PathConfig> OnFinalizePaths(const rex::PathConfig& defaults,
                                                  std::function<void(rex::PathConfig)> resume) override {
-    if (!defaults.game_data_root.empty()) return defaults;
+    if (!defaults.game_data_root.empty()) {
+      gtav::online::SwitchOnIfInstalled(defaults.user_data_root);
+      return defaults;
+    }
     rex::PathConfig paths = defaults;
     const auto data = gtav::ios_setup::DataRoot();
     paths.game_data_root = data / "game";
@@ -177,8 +189,14 @@ class GtavApp : public rex::ReXApp {
     // As the SDK derives it from --user_data_root (user/cache); its default under $HOME/.local is
     // outside the sandbox's writable Documents (create_directories threw: the app aborted).
     paths.cache_root = data / "user" / "cache";
-    if (gtav::ios_setup::DataInstalled()) return paths;
-    gtav::ios_setup::Show([paths, resume] { resume(paths); });
+    if (gtav::ios_setup::DataInstalled()) {
+      gtav::online::SwitchOnIfInstalled(paths.user_data_root);
+      return paths;
+    }
+    gtav::ios_setup::Show([paths, resume] {
+      gtav::online::SwitchOnIfInstalled(paths.user_data_root);
+      resume(paths);
+    });
     return std::nullopt;
   }
 #endif

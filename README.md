@@ -37,6 +37,7 @@ hardware ray tracing on top. It is a Mac and iPhone focused fork of
 [How it works](#how-it-works) ·
 [The Mac](#the-mac) ·
 [The iPhone](#the-iphone) ·
+[Online, by yourself](#online-by-yourself) ·
 [Experimental ray tracing](#experimental-ray-tracing) ·
 [Smooth frames](#smooth-frames) ·
 [Settings](#settings) ·
@@ -148,6 +149,42 @@ The same Metal renderer, tuned to stay cool in your hand.
   fade out in cutscenes (tap for Skip) and as soon as a controller connects.
 - **On-phone setup**: the app finds your disc images in its folder (or on a USB drive), copies and
   checks the game files, and starts.
+
+<p align="center"><img src="docs/art/headers/online-by-yourself.png" alt="Online, by yourself" width="640"></p>
+
+## Online, by yourself
+
+The online mode, played on your Mac or iPhone alone. Nothing connects to the internet: the app answers the
+game's online services itself, on 127.0.0.1, and keeps your character, stats and money in your game
+folder. It is separate from your story save, and you get there the way the Xbox version does it: from
+the loading screen, the character wheel, or the pause menu.
+
+- **Computer players take the empty places.** Races, deathmatches, team modes, captures, survivals,
+  parachuting, gang attacks, golf, tennis, darts and arm wrestling fill up with random people:
+  their own names, faces, ranks, cars and weapons, new ones every lobby.
+- **Co-op jobs and heists with a crew of them.** They drive, fly, fight, hack and carry things
+  towards whatever the job asks of their team. You take any role you like, and your crew takes no cut.
+- **Change places with your crew.** In a co-op job, hold the character button and pick one of the
+  four. The one you leave carries on by themselves.
+- **Contact missions made for one** start with you alone.
+
+`gtav_online_bots` sets how many computer players join (-1 fills every place), and
+`gtav_online_bot_skill` how good they are (1 easy to 4 brutal, 3 by default).
+
+> [!NOTE]
+> **It needs files this project can't give you.** The lists of jobs, the jobs themselves and the
+> online tuning files were downloads from Rockstar's servers, so they are neither here nor linked. The app
+> looks for them in `data/user/online` in your game folder, and `gtav/src/online_server.cpp` describes
+> that folder. The online add-on packs go where your console kept them, in `data/user`. Without the
+> files the mode stays off and nothing else changes.
+
+On the iPhone the same files go into the app's folder, and the touch controls have buttons for the
+drill, the dials, darts and the rest. It is new there and little tested: the jobs have been played through on
+the Mac only.
+
+The crew still gets a hand from the code in tight spots: someone who is stuck out of sight may be set
+down a few metres on, a shootout far away from you may be decided for them, and slow teams may get
+extra time.
 
 <p align="center"><img src="docs/art/headers/experimental-ray-tracing.png" alt="Experimental ray tracing" width="760"></p>
 
@@ -334,6 +371,7 @@ fork it, mirror it or share builds, the same rules apply to you.
   linked in);
 - **game shaders in any form**: SPIR-V, Metal libraries, pipeline caches, a phone's `shader_cache`;
 - **a `VMetal.ipa` made by Build for iPhone**: it contains your compiled game and shaders;
+- **the online mode's files**: job lists, jobs and their pictures, tuning files, add-on packs;
 - your game folder, saves, memory dumps, GPU captures, traces, and logs with game memory in them.
 
 **Working on the code:**

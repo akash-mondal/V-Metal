@@ -47,6 +47,10 @@ void PublishGameState(const GameState& state);
 void SetNativeCamera(bool on);
 bool TakeCameraSwipe(float* dx, float* dy);
 
+// Debug command "vpad <hex pad bits> <lx> <ly> <rx> <ry> <lt> <rt> <ms>": a pad state as the UIKit
+// controls send it (PGPadState), for ms.
+void DebugPad(const PGPadState& state, int ms);
+
 // Draws the controls into the overlay (swap chain size w x h pixels).
 void Draw(ImDrawList* list, float w, float h);
 

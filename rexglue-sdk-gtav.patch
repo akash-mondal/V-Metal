@@ -588,6 +588,23 @@ index 3c2fe09..5009c3f 100644
      0x1F, 0x1E, 0x1D, 0x1C, 0x1B, 0x1A, 0x19, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, 0x10,
      0x1E, 0x1D, 0x1C, 0x1B, 0x1A, 0x19, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, 0x10, 0x0F,
      0x1D, 0x1C, 0x1B, 0x1A, 0x19, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, 0x10, 0x0F, 0x0E,
+diff --git a/include/rex/system/xam/user_profile.h b/include/rex/system/xam/user_profile.h
+index ec37017..d98e3e4 100644
+--- a/include/rex/system/xam/user_profile.h
++++ b/include/rex/system/xam/user_profile.h
+@@ -218,7 +218,11 @@ class UserProfile {
+ 
+   uint64_t xuid() const { return xuid_; }
+   std::string name() const { return name_; }
+-  uint32_t signin_state() const { return 1; }
++  // 1 = signed in locally; 2 = signed in to Xbox Live (xlive_local).
++  uint32_t signin_state() const;
++  // The Xbox Live XUID the title sees with xlive_local (0x0009... like a Live account). Saves
++  // stay under xuid(), the offline one.
++  uint64_t online_xuid() const { return 0x0009000000BA5E01ull; }
+   uint32_t type() const { return 1 | 2; /* local | online profile? */ }
+ 
+   void set_kernel_state(KernelState* ks) { kernel_state_ = ks; }
 diff --git a/include/rex/system/xobject.h b/include/rex/system/xobject.h
 index 0a43f07..ea9bb29 100644
 --- a/include/rex/system/xobject.h
@@ -4924,6 +4941,171 @@ index c7c440d..95eaccf 100644
    bool is_queued = false;
    sdl_pumpevents_queued_.compare_exchange_strong(is_queued, true);
    if (!is_queued) {
+diff --git a/src/kernel/CMakeLists.txt b/src/kernel/CMakeLists.txt
+index 984b97d..e7117f2 100644
+--- a/src/kernel/CMakeLists.txt
++++ b/src/kernel/CMakeLists.txt
+@@ -14,6 +14,7 @@ set(REXKERNEL_SOURCES
+     xam/xam_locale.cpp
+     xam/xam_msg.cpp
+     xam/xam_net.cpp
++    xam/xam_xhttp.cpp
+     xam/xam_notify.cpp
+     xam/xam_nui.cpp
+     xam/xam_party.cpp
+diff --git a/src/kernel/xam/apps/xgi_app.cpp b/src/kernel/xam/apps/xgi_app.cpp
+index 2b222da..5116323 100644
+--- a/src/kernel/xam/apps/xgi_app.cpp
++++ b/src/kernel/xam/apps/xgi_app.cpp
+@@ -12,6 +12,36 @@
+ #include <rex/kernel/xam/apps/xgi_app.h>
+ #include <rex/logging.h>
+ #include <rex/thread.h>
++#include <rex/cvar.h>
++
++#include <cstring>
++#include <random>
++
++REXCVAR_DECLARE(bool, xlive_local);
++
++namespace {
++// xlive_local: a hosted session gets a fresh online-peer session id and key, and this machine as
++// its host address (the same XNADDR XNetGetTitleXnAddr reports).
++void FillLocalSessionInfo(uint8_t* info, uint8_t* nonce) {
++  static std::mt19937_64 rng{std::random_device{}()};
++  const uint64_t id = rng(), k0 = rng(), k1 = rng();
++  if (info) {
++    std::memset(info, 0, 60);
++    for (int i = 0; i < 8; ++i) info[i] = uint8_t(id >> (56 - 8 * i));
++    info[0] = uint8_t(0x80 | (info[0] & 0x0F));  // XNET_XNKID_ONLINE_PEER
++    uint8_t* addr = info + 8;                     // XNADDR
++    addr[0] = 127, addr[3] = 1;                   // ina 127.0.0.1
++    addr[4] = 127, addr[7] = 1;                   // inaOnline 127.0.0.1
++    addr[8] = 3074 >> 8, addr[9] = 3074 & 0xFF;   // wPortOnline
++    std::memset(addr + 10, 0xCC, 6);              // abEnet
++    for (int i = 0; i < 8; ++i) info[44 + i] = uint8_t(k0 >> (56 - 8 * i)), info[52 + i] = uint8_t(k1 >> (56 - 8 * i));
++  }
++  if (nonce) {
++    const uint64_t n = rng() | 1;
++    for (int i = 0; i < 8; ++i) nonce[i] = uint8_t(n >> (56 - 8 * i));
++  }
++}
++}  // namespace
+ 
+ namespace rex {
+ namespace kernel {
+@@ -113,6 +143,9 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+           "{:08X})",
+           session_ptr, flags, num_slots_public, num_slots_private, user_xuid, session_info_ptr,
+           nonce_ptr);
++      if (REXCVAR_GET(xlive_local) && (flags & 1))  // XSESSION_CREATE_HOST
++        FillLocalSessionInfo(session_info_ptr ? memory_->TranslateVirtual(session_info_ptr) : nullptr,
++                             nonce_ptr ? memory_->TranslateVirtual(nonce_ptr) : nullptr);
+       return X_E_SUCCESS;
+     }
+     case 0x000B0011: {
+@@ -140,6 +173,18 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+                     user_count, xuid_array_ptr, user_index_array, private_slots_array);
+       return X_E_SUCCESS;
+     }
++    case 0x000B0013: {
++      // Same layout as join (0x000B0012); the private slot array is not used.
++      assert_true(!buffer_length || buffer_length == 20);
++      uint32_t session_ptr = memory::load_and_swap<uint32_t>(buffer + 0);
++      uint32_t user_count = memory::load_and_swap<uint32_t>(buffer + 4);
++      uint32_t xuid_array_ptr = memory::load_and_swap<uint32_t>(buffer + 8);
++      uint32_t user_index_array = memory::load_and_swap<uint32_t>(buffer + 12);
++      REXKRNL_DEBUG("{}({:08X}, {}, {:08X}, {:08X})",
++                    xuid_array_ptr == 0 ? "XGISessionLeaveLocal" : "XGISessionLeaveRemote",
++                    session_ptr, user_count, xuid_array_ptr, user_index_array);
++      return X_E_SUCCESS;
++    }
+     case 0x000B0014: {
+       assert_true(!buffer_length || buffer_length == 16);
+ 
+@@ -213,6 +258,12 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+       REXKRNL_DEBUG("XSessionSearchEx({}, {}, {}, {}, {}, {:08X}, {:08X}, {}, {:08X}, {})",
+                     proc_index, user_index, num_results, num_props, num_ctx, props_ptr, ctx_ptr,
+                     results_buffer_size, search_results_ptr, num_users);
++      if (REXCVAR_GET(xlive_local) && search_results_ptr && results_buffer_size >= 8) {
++        // XSESSION_SEARCHRESULT_HEADER: no sessions found.
++        auto header = memory_->TranslateVirtual(search_results_ptr);
++        memory::store_and_swap<uint32_t>(header + 0, 0);
++        memory::store_and_swap<uint32_t>(header + 4, search_results_ptr + 8);
++      }
+ 
+       return X_E_SUCCESS;
+     }
+diff --git a/src/kernel/xam/xam_enum.cpp b/src/kernel/xam/xam_enum.cpp
+index 9dcab94..76b2997 100644
+--- a/src/kernel/xam/xam_enum.cpp
++++ b/src/kernel/xam/xam_enum.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <rex/kernel/xam/module.h>
+ #include <rex/kernel/xam/private.h>
++#include <rex/cvar.h>
+ #include <rex/logging.h>
+ #include <rex/hook.h>
+ #include <rex/types.h>
+@@ -25,6 +26,18 @@
+ 
+ #include <fmt/format.h>
+ 
++#include <algorithm>
++#include <cstring>
++#if !REX_PLATFORM_WIN32
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#endif
++
++REXCVAR_DECLARE(bool, xlive_local);
++REXCVAR_DEFINE_STRING(xlive_local_server_info,
++                      "{cluster=qwest,name=EWR,svcid=0x54540875,titleid=0x545408A7,env=prod,tz=-5,ts={n=pres,p=30101}}",
++                      "Network", "With xlive_local: the info string of the one title server XTitleServerCreateEnumerator lists");
++
+ namespace rex {
+ namespace kernel {
+ namespace xam {
+@@ -83,8 +96,36 @@ u32 XamEnumerate_entry(u32 handle, u32 flags, mapped_void buffer, u32 buffer_len
+   return result;
+ }
+ 
+-u32 XamCreateEnumeratorHandle_entry(u32 unk1, u32 unk2, u32 unk3, u32 unk4, u32 unk5, u32 unk6,
+-                                    u32 unk7, u32 unk8) {
++// XTitleServerCreateEnumerator (open message 0x58039): with xlive_local, the title's Xbox Live
++// server list holds one server, this machine (XTITLE_SERVER_INFO: address, flags, 200-byte info
++// string). The info string is the one GTA V's presence service lookup reads.
++u32 XamCreateEnumeratorHandle_entry(u32 user_index, u32 app_id, u32 open_message, u32 close_message,
++                                    u32 extra_size, u32 item_count, u32 flags, mapped_u32 out_handle) {
++  if (REXCVAR_GET(xlive_local) && open_message == 0x58039 && out_handle) {
++    constexpr size_t kItemSize = 208;
++    auto e = make_object<XStaticUntypedEnumerator>(REX_KERNEL_STATE(), std::max<u32>(item_count, 1), kItemSize);
++    void* extra = nullptr;
++    auto result = e->Initialize(user_index, app_id, open_message, close_message, flags, extra_size, &extra);
++    if (XFAILED(result)) return result;
++    uint8_t* item = e->AppendItem();
++    std::memset(item, 0, kItemSize);
++    const uint32_t loopback = htonl(INADDR_LOOPBACK);
++    std::memcpy(item, &loopback, 4);  // network order, as the 360 keeps it
++    rex::string::copy_truncating(reinterpret_cast<char*>(item + 8), REXCVAR_GET(xlive_local_server_info),
++                                 kItemSize - 8);
++    *out_handle = e->handle();
++    REXKRNL_INFO("XamCreateEnumeratorHandle: local title server list (1 server)");
++    return X_ERROR_SUCCESS;
++  }
++  // xlive_local: every other Xbox Live list (marketplace offers, ...) opens and is empty.
++  if (REXCVAR_GET(xlive_local) && app_id == 0xFC && out_handle) {
++    auto e = make_object<XStaticUntypedEnumerator>(REX_KERNEL_STATE(), std::max<u32>(item_count, 1), 4);
++    void* extra = nullptr;
++    auto result = e->Initialize(user_index, app_id, open_message, close_message, flags, extra_size, &extra);
++    if (XFAILED(result)) return result;
++    *out_handle = e->handle();
++    return X_ERROR_SUCCESS;
++  }
+   return X_ERROR_INVALID_PARAMETER;
+ }
+ 
 diff --git a/src/kernel/xam/xam_info.cpp b/src/kernel/xam/xam_info.cpp
 index 1fda053..7c65432 100644
 --- a/src/kernel/xam/xam_info.cpp
@@ -4972,6 +5154,1193 @@ index 1fda053..7c65432 100644
    return X_STATUS_SUCCESS;
  }
  
+diff --git a/src/kernel/xam/xam_misc.cpp b/src/kernel/xam/xam_misc.cpp
+index ff6cb56..996ed95 100644
+--- a/src/kernel/xam/xam_misc.cpp
++++ b/src/kernel/xam/xam_misc.cpp
+@@ -808,10 +808,7 @@ REX_EXPORT_STUB(__imp__XampSetOmnitureCallbackFunction);
+ REX_EXPORT_STUB(__imp__XampSetSamplingRandomValue);
+ REX_EXPORT_STUB(__imp__XampSystemInput);
+ REX_EXPORT_STUB(__imp__XampWebInstrumentationSetProfileCounts);
+-REX_EXPORT_STUB(__imp__XampXAuthGetTitleBuffer);
+ REX_EXPORT_STUB(__imp__XampXAuthIsLocalSocketAllowed);
+-REX_EXPORT_STUB(__imp__XampXAuthShutdown);
+-REX_EXPORT_STUB(__imp__XampXAuthStartup);
+ REX_EXPORT_STUB(__imp__XapiDirectoryInformationToFindData);
+ REX_EXPORT_STUB(__imp__XapiFormatObjectAttributes);
+ REX_EXPORT_STUB(__imp__XapiFormatTimeOut);
+diff --git a/src/kernel/xam/xam_net.cpp b/src/kernel/xam/xam_net.cpp
+index 58e36a4..6bb31b6 100644
+--- a/src/kernel/xam/xam_net.cpp
++++ b/src/kernel/xam/xam_net.cpp
+@@ -13,12 +13,15 @@
+ #pragma GCC diagnostic ignored "-Wunused-parameter"
+ 
+ #include <cstring>
++#include <string>
++#include <string_view>
+ 
+ #if REX_PLATFORM_MAC
+ #include <sys/select.h>
+ #endif
+ 
+ #include <rex/chrono/clock.h>
++#include <rex/cvar.h>
+ #include <rex/kernel/xam/module.h>
+ #include <rex/kernel/xam/private.h>
+ #include <rex/kernel/xboxkrnl/error.h>
+@@ -44,6 +47,16 @@
+ #include <sys/socket.h>
+ #endif
+ 
++// Local Xbox Live (12-21): the title believes it is signed in to Xbox Live and connected, and its
++// online services (the hosts in xlive_local_hosts) resolve to this machine, where the app serves
++// them. Nothing leaves the device.
++REXCVAR_DEFINE_BOOL(xlive_local, false, "Network",
++                    "Pretend to be signed in to Xbox Live; online services go to a local server");
++REXCVAR_DEFINE_UINT32(xlive_local_http_port, 0, "Network",
++                      "With xlive_local: connections to 127.0.0.1:80 go to this port instead (0 = port 80)");
++REXCVAR_DEFINE_STRING(xlive_local_hosts, ".vmetal.local", "Network",
++                      "With xlive_local: host names (comma separated; a leading '.' matches a domain) that resolve to 127.0.0.1");
++
+ namespace rex {
+ namespace kernel {
+ namespace xam {
+@@ -456,9 +469,27 @@ u32 NetDll_XNetGetTitleXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
+ 
+   std::memset(addr_ptr->abOnline, 0, 20);
+ 
++  if (REXCVAR_GET(xlive_local)) {
++    addr_ptr->inaOnline.s_addr = htonl(INADDR_LOOPBACK);
++    addr_ptr->wPortOnline = 3074;
++    return XnAddrStatus::XNET_GET_XNADDR_STATIC | XnAddrStatus::XNET_GET_XNADDR_GATEWAY |
++           XnAddrStatus::XNET_GET_XNADDR_DNS | XnAddrStatus::XNET_GET_XNADDR_ONLINE;
++  }
+   return XnAddrStatus::XNET_GET_XNADDR_STATIC;
+ }
+ 
++// xlive_local: XNetConnect succeeds at once and every connection reports connected; a title
++// server's address is its own (no Xbox Live security association to set up).
++u32 NetDll_XNetConnect_entry(u32 caller, u32 ina) { return 0; }
++u32 NetDll_XNetGetConnectStatus_entry(u32 caller, u32 ina) {
++  return REXCVAR_GET(xlive_local) ? 2 : 0;  // XNET_CONNECT_STATUS_CONNECTED : IDLE
++}
++u32 NetDll_XNetServerToInAddr_entry(u32 caller, u32 ina, u32 service_id, mapped_u32 pina) {
++  if (!REXCVAR_GET(xlive_local)) return 0x80070057;  // E_INVALIDARG
++  if (pina) *pina = ina;  // both in network order
++  return 0;
++}
++
+ u32 NetDll_XNetGetDebugXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
+   addr_ptr.Zero();
+ 
+@@ -506,15 +537,42 @@ struct XEthernetStatus {
+ };
+ 
+ u32 NetDll_XNetGetEthernetLinkStatus_entry(u32 caller) {
+-  return 0;
++  // xlive_local: a cable is plugged in (XNET_ETHERNET_LINK_ACTIVE | 100MBPS | FULL_DUPLEX).
++  return REXCVAR_GET(xlive_local) ? 0x0B : 0;
++}
++
++bool XLiveLocalHost(std::string_view host) {
++  if (!REXCVAR_GET(xlive_local) || host.empty()) return false;
++  std::string_view list = REXCVAR_GET(xlive_local_hosts);
++  while (!list.empty()) {
++    const size_t comma = list.find(',');
++    std::string_view item = list.substr(0, comma);
++    list = comma == std::string_view::npos ? std::string_view() : list.substr(comma + 1);
++    while (!item.empty() && item.front() == ' ') item.remove_prefix(1);
++    while (!item.empty() && item.back() == ' ') item.remove_suffix(1);
++    if (item.empty()) continue;
++    if (item.front() == '.' ? (host.size() > item.size() && host.ends_with(item)) || host == item.substr(1)
++                            : host == item)
++      return true;
++  }
++  return false;
+ }
+ 
+ u32 NetDll_XNetDnsLookup_entry(u32 caller, mapped_string host, u32 event_handle, mapped_u32 pdns) {
+-  // TODO(gibbed): actually implement this
++  const std::string name = host ? std::string(host.host_address()) : std::string();
++  const bool local = XLiveLocalHost(name);
++  if (REXCVAR_GET(xlive_local)) REXKRNL_WARN("XNetDnsLookup {} -> {}", name, local ? "127.0.0.1" : "not found");
+   if (pdns) {
+     auto dns_guest = REX_KERNEL_MEMORY()->SystemHeapAlloc(sizeof(XNDNS));
+     auto dns = REX_KERNEL_MEMORY()->TranslateVirtual<XNDNS*>(dns_guest);
+-    dns->status = 1;  // non-zero = error
++    std::memset(dns, 0, sizeof(XNDNS));
++    if (local) {
++      dns->status = 0;
++      dns->cina = 1;
++      dns->aina[0].s_addr = htonl(INADDR_LOOPBACK);
++    } else {
++      dns->status = 1;  // non-zero = error
++    }
+     *pdns = dns_guest;
+   }
+   if (event_handle) {
+@@ -559,6 +617,7 @@ u32 NetDll_XNetQosRelease_entry(u32 caller, ppc_ptr_t<XNQOS> qos) {
+ 
+ u32 NetDll_XNetQosListen_entry(u32 caller, mapped_void id, mapped_void data, u32 data_size, u32 r7,
+                                u32 flags) {
++  if (REXCVAR_GET(xlive_local)) return 0;  // nobody probes a local session; listening "works"
+   return X_ERROR_FUNCTION_FAILED;
+ }
+ 
+@@ -688,6 +747,20 @@ u32 NetDll_connect_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> nam
+   }
+ 
+   N_XSOCKADDR native_name(name);
++  // xlive_local: the local services listen on 127.0.0.1:xlive_local_http_port (port 80 needs root
++  // on the Mac); the title's connections to 127.0.0.1:80 go there.
++  if (REXCVAR_GET(xlive_local) && native_name.address_family == 2 /* AF_INET */) {
++    const uint8_t* sa = reinterpret_cast<const uint8_t*>(native_name.sa_data);
++    const uint16_t port = uint16_t(sa[0] << 8 | sa[1]);
++    const bool loopback = sa[2] == 127 && sa[3] == 0 && sa[4] == 0 && sa[5] == 1;
++    const uint32_t to = REXCVAR_GET(xlive_local_http_port);
++    if (loopback && port == 80 && to && to < 65536) {
++      native_name.sa_data[0] = char(to >> 8);
++      native_name.sa_data[1] = char(to & 0xFF);
++    }
++    REXKRNL_WARN("connect {}.{}.{}.{}:{}{}", sa[2], sa[3], sa[4], sa[5], port,
++                 loopback && port == 80 && to ? fmt::format(" -> port {}", to) : std::string());
++  }
+   X_STATUS status = socket->Connect(&native_name, namelen);
+   if (XFAILED(status)) {
+     XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
+@@ -1006,49 +1079,32 @@ REX_EXPORT_STUB(__imp__NetDll_WSAGetOverlappedResult);
+ REX_EXPORT_STUB(__imp__NetDll_WSARecv);
+ REX_EXPORT_STUB(__imp__NetDll_WSASend);
+ REX_EXPORT_STUB(__imp__NetDll_WSAStartupEx);
+-REX_EXPORT_STUB(__imp__NetDll_XHttpCloseHandle);
+-REX_EXPORT_STUB(__imp__NetDll_XHttpConnect);
+ REX_EXPORT_STUB(__imp__NetDll_XHttpCrackUrl);
+ REX_EXPORT_STUB(__imp__NetDll_XHttpCrackUrlW);
+ REX_EXPORT_STUB(__imp__NetDll_XHttpCreateUrl);
+ REX_EXPORT_STUB(__imp__NetDll_XHttpCreateUrlW);
+-REX_EXPORT_STUB(__imp__NetDll_XHttpDoWork);
+ REX_EXPORT_STUB(__imp__NetDll_XHttpGetPerfCounters);
+-REX_EXPORT_STUB(__imp__NetDll_XHttpOpen);
+-REX_EXPORT_STUB(__imp__NetDll_XHttpOpenRequest);
+ REX_EXPORT_STUB(__imp__NetDll_XHttpOpenRequestUsingMemory);
+ REX_EXPORT_STUB(__imp__NetDll_XHttpQueryAuthSchemes);
+-REX_EXPORT_STUB(__imp__NetDll_XHttpQueryHeaders);
+ REX_EXPORT_STUB(__imp__NetDll_XHttpQueryOption);
+-REX_EXPORT_STUB(__imp__NetDll_XHttpReadData);
+-REX_EXPORT_STUB(__imp__NetDll_XHttpReceiveResponse);
+ REX_EXPORT_STUB(__imp__NetDll_XHttpResetPerfCounters);
+-REX_EXPORT_STUB(__imp__NetDll_XHttpSendRequest);
+ REX_EXPORT_STUB(__imp__NetDll_XHttpSetCredentials);
+ REX_EXPORT_STUB(__imp__NetDll_XHttpSetOption);
+-REX_EXPORT_STUB(__imp__NetDll_XHttpSetStatusCallback);
+-REX_EXPORT_STUB(__imp__NetDll_XHttpShutdown);
+-REX_EXPORT_STUB(__imp__NetDll_XHttpStartup);
+-REX_EXPORT_STUB(__imp__NetDll_XHttpWriteData);
+-REX_EXPORT_STUB(__imp__NetDll_XNetConnect);
++REX_EXPORT(__imp__NetDll_XNetConnect, rex::kernel::xam::NetDll_XNetConnect_entry)
+ REX_EXPORT_STUB(__imp__NetDll_XNetCreateKey);
+ REX_EXPORT_STUB(__imp__NetDll_XNetDnsReverseLookup);
+ REX_EXPORT_STUB(__imp__NetDll_XNetDnsReverseRelease);
+ REX_EXPORT_STUB(__imp__NetDll_XNetGetBroadcastVersionStatus);
+-REX_EXPORT_STUB(__imp__NetDll_XNetGetConnectStatus);
++REX_EXPORT(__imp__NetDll_XNetGetConnectStatus, rex::kernel::xam::NetDll_XNetGetConnectStatus_entry)
+ REX_EXPORT_STUB(__imp__NetDll_XNetGetSystemLinkPort);
+ REX_EXPORT_STUB(__imp__NetDll_XNetGetXnAddrPlatform);
+-REX_EXPORT_STUB(__imp__NetDll_XNetInAddrToServer);
+ REX_EXPORT_STUB(__imp__NetDll_XNetQosGetListenStats);
+ REX_EXPORT_STUB(__imp__NetDll_XNetQosLookup);
+-REX_EXPORT_STUB(__imp__NetDll_XNetRegisterKey);
+ REX_EXPORT_STUB(__imp__NetDll_XNetReplaceKey);
+-REX_EXPORT_STUB(__imp__NetDll_XNetServerToInAddr);
++REX_EXPORT(__imp__NetDll_XNetServerToInAddr, rex::kernel::xam::NetDll_XNetServerToInAddr_entry)
+ REX_EXPORT_STUB(__imp__NetDll_XNetSetOpt);
+ REX_EXPORT_STUB(__imp__NetDll_XNetStartupEx);
+ REX_EXPORT_STUB(__imp__NetDll_XNetTsAddrToInAddr);
+-REX_EXPORT_STUB(__imp__NetDll_XNetUnregisterInAddr);
+-REX_EXPORT_STUB(__imp__NetDll_XNetUnregisterKey);
+ REX_EXPORT_STUB(__imp__NetDll_XmlDownloadContinue);
+ REX_EXPORT_STUB(__imp__NetDll_XmlDownloadGetParseTime);
+ REX_EXPORT_STUB(__imp__NetDll_XmlDownloadGetReceivedDataSize);
+@@ -1076,7 +1132,6 @@ REX_EXPORT_STUB(__imp__NetDll_XnpLogonClearQEvent);
+ REX_EXPORT_STUB(__imp__NetDll_XnpLogonGetChallenge);
+ REX_EXPORT_STUB(__imp__NetDll_XnpLogonGetQFlags);
+ REX_EXPORT_STUB(__imp__NetDll_XnpLogonGetQVals);
+-REX_EXPORT_STUB(__imp__NetDll_XnpLogonGetStatus);
+ REX_EXPORT_STUB(__imp__NetDll_XnpLogonSetChallengeResponse);
+ REX_EXPORT_STUB(__imp__NetDll_XnpLogonSetPState);
+ REX_EXPORT_STUB(__imp__NetDll_XnpLogonSetQEvent);
+@@ -1098,5 +1153,4 @@ REX_EXPORT_STUB(__imp__NetDll_XnpToolSetCallbacks);
+ REX_EXPORT_STUB(__imp__NetDll_XnpUnregisterKeyForCallerType);
+ REX_EXPORT_STUB(__imp__NetDll_XnpUpdateConfigParams);
+ REX_EXPORT_STUB(__imp__NetDll_getpeername);
+-REX_EXPORT_STUB(__imp__NetDll_getsockname);
+ REX_EXPORT_STUB(__imp__NetDll_getsockopt);
+diff --git a/src/kernel/xam/xam_user.cpp b/src/kernel/xam/xam_user.cpp
+index 8778066..3b15505 100644
+--- a/src/kernel/xam/xam_user.cpp
++++ b/src/kernel/xam/xam_user.cpp
+@@ -30,6 +30,8 @@
+ 
+ REXCVAR_DEFINE_UINT32(user_language, 1, "Kernel", "User's language ID");
+ 
++REXCVAR_DECLARE(bool, xlive_local);
++
+ namespace rex {
+ namespace kernel {
+ namespace xam {
+@@ -50,7 +52,7 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
+       auto type = user_profile->type() & type_mask;
+       if (type & (2 | 4)) {
+         // maybe online profile?
+-        xuid = user_profile->xuid();
++        xuid = REXCVAR_GET(xlive_local) ? user_profile->online_xuid() : user_profile->xuid();
+         result = X_E_SUCCESS;
+       } else if (type & 1) {
+         // maybe offline profile?
+@@ -97,7 +99,8 @@ i32 XamUserGetSigninInfo_entry(u32 user_index, u32 flags, ppc_ptr_t<X_USER_SIGNI
+   }
+ 
+   const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+-  info->xuid = user_profile->xuid();
++  // flags 1 = XUSER_GET_SIGNIN_INFO_ONLINE_XUID_ONLY, 2 = OFFLINE_XUID_ONLY.
++  info->xuid = REXCVAR_GET(xlive_local) && !(flags & 2) ? user_profile->online_xuid() : user_profile->xuid();
+   info->signin_state = user_profile->signin_state();
+   rex::string::copy_truncating(info->name, user_profile->name(), rex::countof(info->name));
+   return X_E_SUCCESS;
+@@ -382,8 +385,9 @@ u32 XamUserCheckPrivilege_entry(u32 user_index, u32 mask, mapped_u32 out_value)
+     }
+   }
+ 
+-  // If we deny everything, games should hopefully not try to do stuff.
+-  *out_value = 0;
++  // If we deny everything, games should hopefully not try to do stuff. With xlive_local the
++  // account has every Xbox Live privilege (multiplayer, content, communications).
++  *out_value = REXCVAR_GET(xlive_local) ? 1 : 0;
+   return X_ERROR_SUCCESS;
+ }
+ 
+@@ -765,12 +769,9 @@ REX_EXPORT_STUB(__imp__XamUserCreateStatsEnumerator);
+ REX_EXPORT_STUB(__imp__XamUserCreateTitlesPlayedEnumerator);
+ REX_EXPORT_STUB(__imp__XamUserFlushLogonQueue);
+ REX_EXPORT_STUB(__imp__XamUserGetAge);
+-REX_EXPORT_STUB(__imp__XamUserGetAgeGroup);
+ REX_EXPORT_STUB(__imp__XamUserGetCachedUserFlags);
+ REX_EXPORT_STUB(__imp__XamUserGetDeviceId);
+ REX_EXPORT_STUB(__imp__XamUserGetIndexFromXUID);
+-REX_EXPORT_STUB(__imp__XamUserGetMembershipTierFromXUID);
+-REX_EXPORT_STUB(__imp__XamUserGetOnlineCountryFromXUID);
+ REX_EXPORT_STUB(__imp__XamUserGetOnlineLanguageFromXUID);
+ REX_EXPORT_STUB(__imp__XamUserGetOnlineXUIDFromOfflineXUID);
+ REX_EXPORT_STUB(__imp__XamUserGetReportingInfo);
+diff --git a/src/kernel/xam/xam_xhttp.cpp b/src/kernel/xam/xam_xhttp.cpp
+new file mode 100644
+index 0000000..4c90103
+--- /dev/null
++++ b/src/kernel/xam/xam_xhttp.cpp
+@@ -0,0 +1,902 @@
++/**
++ * XHttp and the other Xbox Live calls a title needs to reach its online services, for local Xbox
++ * Live (xlive_local). XHttp requests go only to hosts that resolve to this machine (see
++ * XLiveLocalHost) and are answered by the app's local server; anything else fails as if the
++ * network were down. Nothing leaves the device.
++ *
++ * The XHttp handle and notification model follows XeniOS' xam_xhttp.cc
++ * (Copyright 2026 Ben Vanik, BSD license): an always-asynchronous WinHTTP whose status callbacks
++ * run on the title's thread from XHttpDoWork.
++ */
++
++#pragma GCC diagnostic ignored "-Wunused-parameter"
++
++#include <algorithm>
++#include <cstring>
++#include <deque>
++#include <mutex>
++#include <optional>
++#include <utility>
++#include <string>
++#include <string_view>
++#include <unordered_map>
++#include <vector>
++
++#include <rex/cvar.h>
++#include <rex/hook.h>
++#include <rex/kernel/xam/private.h>
++#include <rex/logging.h>
++#include <rex/system/kernel_state.h>
++#include <rex/system/xthread.h>
++#include <rex/types.h>
++
++#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <unistd.h>
++#endif
++
++REXCVAR_DECLARE(bool, xlive_local);
++REXCVAR_DECLARE(uint32_t, xlive_local_http_port);
++
++namespace rex {
++namespace kernel {
++namespace xam {
++using namespace rex::system;
++
++bool XLiveLocalHost(std::string_view host);
++
++namespace {
++
++constexpr uint32_t kStatusHandleClosing = 0x00000800;
++constexpr uint32_t kStatusHeadersAvailable = 0x00020000;
++constexpr uint32_t kStatusReadComplete = 0x00080000;
++constexpr uint32_t kStatusWriteComplete = 0x00100000;
++constexpr uint32_t kStatusRequestError = 0x00200000;
++constexpr uint32_t kStatusSendRequestComplete = 0x00400000;
++
++constexpr uint32_t kApiReceiveResponse = 1;
++constexpr uint32_t kApiReadData = 3;
++constexpr uint32_t kApiWriteData = 4;
++
++constexpr uint32_t kErrorInvalidHandle = 6;
++constexpr uint32_t kErrorNotEnoughMemory = 8;
++constexpr uint32_t kErrorInvalidParameter = 87;
++constexpr uint32_t kErrorInsufficientBuffer = 122;
++constexpr uint32_t kErrorAlreadyExists = 183;
++constexpr uint32_t kWinHttpInvalidOption = 12009;
++constexpr uint32_t kWinHttpIncorrectHandleType = 12018;
++constexpr uint32_t kWinHttpIncorrectHandleState = 12019;
++constexpr uint32_t kWinHttpCannotConnect = 12029;
++constexpr uint32_t kWinHttpConnectionError = 12030;
++constexpr uint32_t kWinHttpHeaderNotFound = 12150;
++
++constexpr uint32_t kQueryRawHeadersCrlf = 22;
++constexpr uint32_t kQueryStatusCode = 65534;
++constexpr uint32_t kQueryCustom = 65535;
++constexpr uint32_t kQueryFlagNumber = 0x20000000;
++
++// The headers a query level names, by level (WinHTTP's table).
++constexpr const char* kQueryHeaderNames[] = {
++    "Accept", "Accept-Charset", "Accept-Encoding", "Accept-Language", "Accept-Ranges", "Allow",
++    "Cache-Control", "Connection", "Content-Language", "Content-Length",
++    "Content-Transfer-Encoding", "Content-Type", "Date", "Expires", "Ext", "Host", "If-Match",
++    "If-Modified-Since", "If-None-Match", "If-Range", "If-Unmodified-Since", "Last-Modified",
++    nullptr, "Man", "MIME-Version", "MX", "NT", "NTS", "Range", "Referer", "Server", "SEQ", "SID",
++    "ST", "Timeout", "Transfer-Encoding", "Unless-Modified-Since", "User-Agent", "USN", "X-Delay",
++    "X-DelayFlags", "X-Err", "Content-Range",
++};
++
++enum class Type : uint32_t { kRequest = 1, kConnect = 2, kSession = 3 };
++
++// Each handle is a small guest block: +0 type, +4 the handle itself (what a closing notification
++// points at), +8 the {api, error} a request error points at, +0x10 the count a write completion
++// points at.
++constexpr uint32_t kBlockSize = 0x20;
++
++struct Handle {
++  Type type;
++  uint64_t serial = 0;
++  uint32_t parent = 0;
++  uint32_t session = 0;
++  uint32_t callback = 0;
++  uint32_t notify_flags = 0;
++  uint32_t context = 0;
++  std::string user_agent;
++  std::string server;
++  uint16_t port = 0;
++  uint32_t open_request = 0;
++  // Request state.
++  std::string verb, object_name, request_headers;
++  std::vector<uint8_t> body;
++  uint32_t upload_remaining = 0;
++  // Sent with no total length: the body is whatever is written before the response is asked for.
++  bool open_upload = false;
++  // A chunked upload: the title writes the chunk framing itself and ends with an empty chunk.
++  bool chunked = false;
++  bool upload_done = false;
++  std::string chunked_raw;
++  bool sent = false, send_complete = false, receiving = false, headers_available = false;
++  std::string response_headers;
++  std::vector<uint8_t> response_body;
++  size_t read_offset = 0;
++};
++
++struct Notification {
++  uint32_t handle;
++  uint64_t serial;
++  uint32_t status;
++  uint32_t info = 0;
++  uint32_t info_length = 0;
++  uint32_t api = 0, error = 0, bytes = 0;
++  std::vector<uint8_t> data;
++  uint32_t callback = 0, context = 0;  // only for a closing handle
++};
++
++struct State {
++  std::mutex mutex;
++  std::unordered_map<uint32_t, Handle> handles;
++  std::unordered_map<uint32_t, std::deque<Notification>> pending;
++  uint64_t next_serial = 1;
++};
++
++State& GetState() {
++  static State* state = new State();
++  return *state;
++}
++
++uint8_t* Guest(uint32_t address) {
++  return REX_KERNEL_MEMORY()->TranslateVirtual<uint8_t*>(address);
++}
++void StoreBE32(uint8_t* p, uint32_t v) {
++  v = __builtin_bswap32(v);
++  std::memcpy(p, &v, 4);
++}
++void StoreBE64(uint8_t* p, uint64_t v) {
++  v = __builtin_bswap64(v);
++  std::memcpy(p, &v, 8);
++}
++uint32_t LoadBE32(const uint8_t* p) {
++  uint32_t v;
++  std::memcpy(&v, p, 4);
++  return __builtin_bswap32(v);
++}
++
++std::string GuestString(const char* text, size_t max_length = 0x1000) {
++  return text ? std::string(text, strnlen(text, max_length)) : std::string();
++}
++
++bool EqualsIgnoreCase(std::string_view a, std::string_view b) {
++  return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
++           return std::tolower(uint8_t(x)) == std::tolower(uint8_t(y));
++         });
++}
++
++Handle* Find(State& state, uint32_t handle, Type type) {
++  auto it = state.handles.find(handle);
++  if (it == state.handles.end() || it->second.type != type) {
++    XThread::SetLastError(kWinHttpIncorrectHandleType);
++    return nullptr;
++  }
++  return &it->second;
++}
++
++uint32_t Create(State& state, Type type, uint32_t parent) {
++  const uint32_t block = REX_KERNEL_MEMORY()->SystemHeapAlloc(kBlockSize);
++  if (!block) {
++    XThread::SetLastError(kErrorNotEnoughMemory);
++    return 0;
++  }
++  uint8_t* data = Guest(block);
++  std::memset(data, 0, kBlockSize);
++  StoreBE32(data + 0, uint32_t(type));
++  StoreBE32(data + 4, block);
++  Handle handle;
++  handle.type = type;
++  handle.serial = state.next_serial++;
++  handle.parent = parent;
++  handle.session = block;
++  if (parent) {
++    const Handle& owner = state.handles.at(parent);
++    handle.session = owner.session;
++    handle.callback = owner.callback;
++    handle.notify_flags = owner.notify_flags;
++    handle.user_agent = owner.user_agent;
++    handle.server = owner.server;
++    handle.port = owner.port;
++  }
++  state.handles.emplace(block, std::move(handle));
++  return block;
++}
++
++void Queue(State& state, const Handle& entry, uint32_t handle, Notification n) {
++  if (!entry.session) return;
++  n.handle = handle;
++  n.serial = entry.serial;
++  state.pending[entry.session].push_back(std::move(n));
++}
++
++void QueueError(State& state, const Handle& entry, uint32_t handle, uint32_t api, uint32_t error) {
++  Notification n{};
++  n.status = kStatusRequestError;
++  n.info = handle + 8;
++  n.info_length = 8;
++  n.api = api;
++  n.error = error;
++  Queue(state, entry, handle, std::move(n));
++}
++
++// Runs the title's status callbacks without the lock held, since they call back in.
++void RunCallbacks(State& state, std::vector<Notification>& notifications) {
++  auto* thread = XThread::GetCurrentThread();
++  for (auto& n : notifications) {
++    const bool closing = n.status == kStatusHandleClosing;
++    uint32_t callback = n.callback, context = n.context, info = n.info, info_length = n.info_length;
++    if (!closing) {
++      std::lock_guard lock(state.mutex);
++      auto it = state.handles.find(n.handle);
++      if (it == state.handles.end() || it->second.serial != n.serial) continue;
++      Handle& entry = it->second;
++      uint8_t* block = Guest(n.handle);
++      switch (n.status) {
++        case kStatusSendRequestComplete:
++          entry.send_complete = true;
++          break;
++        case kStatusHeadersAvailable:
++          entry.headers_available = true;
++          break;
++        case kStatusReadComplete:
++          if (n.data.empty()) {
++            info = 0;  // the end of the response
++          } else {
++            std::memcpy(Guest(info), n.data.data(), n.data.size());
++          }
++          break;
++        case kStatusWriteComplete:
++          StoreBE32(block + 0x10, n.bytes);
++          break;
++        case kStatusRequestError:
++          StoreBE32(block + 8, n.api);
++          StoreBE32(block + 12, n.error);
++          break;
++      }
++      if (!entry.callback || !(entry.notify_flags & n.status)) continue;
++      callback = entry.callback;
++      context = entry.context;
++    }
++    if (thread && callback) {
++      uint64_t args[] = {n.handle, context, n.status, info, info_length};
++      REX_KERNEL_STATE()->function_dispatcher()->Execute(thread->thread_state(), callback, args,
++                                                         5);
++    }
++    if (closing) REX_KERNEL_MEMORY()->SystemHeapFree(n.handle);
++  }
++}
++
++// One HTTP/1.1 exchange with the local server: the request goes out whole and the response is read
++// to the end (Connection: close). Returns 0 or a WinHTTP error.
++uint32_t Exchange(const Handle& entry, std::string* headers_out, std::vector<uint8_t>* body_out) {
++#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++  uint16_t port = entry.port;
++  if (port == 80 && REXCVAR_GET(xlive_local_http_port)) port = REXCVAR_GET(xlive_local_http_port);
++  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
++  if (fd < 0) return kWinHttpCannotConnect;
++  timeval tv{60, 0};
++  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++#ifdef SO_NOSIGPIPE
++  int one = 1;
++  ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
++#endif
++  sockaddr_in addr{};
++  addr.sin_family = AF_INET;
++  addr.sin_port = htons(port);
++  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
++    ::close(fd);
++    return kWinHttpCannotConnect;
++  }
++  // The title's own headers, minus any it sets that we set.
++  std::string extra;
++  std::string_view rest = entry.request_headers;
++  while (!rest.empty()) {
++    const size_t end = rest.find("\r\n");
++    std::string_view line = rest.substr(0, end);
++    rest = end == std::string_view::npos ? std::string_view() : rest.substr(end + 2);
++    if (line.empty()) continue;
++    const std::string_view key = line.substr(0, line.find(':'));
++    if (EqualsIgnoreCase(key, "Content-Length") || EqualsIgnoreCase(key, "Connection") ||
++        EqualsIgnoreCase(key, "Host") || EqualsIgnoreCase(key, "Transfer-Encoding"))
++      continue;
++    extra.append(line).append("\r\n");
++  }
++  std::string request = entry.verb + " " + entry.object_name + " HTTP/1.1\r\nHost: " +
++                        entry.server + "\r\n";
++  if (!entry.user_agent.empty()) request += "User-Agent: " + entry.user_agent + "\r\n";
++  request += extra;
++  request += "Content-Length: " + std::to_string(entry.body.size()) + "\r\nConnection: close\r\n\r\n";
++  request.append(reinterpret_cast<const char*>(entry.body.data()), entry.body.size());
++  for (size_t sent = 0; sent < request.size();) {
++    const ssize_t n = ::send(fd, request.data() + sent, request.size() - sent, 0);
++    if (n <= 0) {
++      ::close(fd);
++      return kWinHttpConnectionError;
++    }
++    sent += size_t(n);
++  }
++  std::string response;
++  char buffer[16384];
++  for (;;) {
++    const ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
++    if (n < 0) {
++      ::close(fd);
++      return kWinHttpConnectionError;
++    }
++    if (n == 0) break;
++    response.append(buffer, size_t(n));
++  }
++  ::close(fd);
++  const size_t split = response.find("\r\n\r\n");
++  if (split == std::string::npos) return kWinHttpConnectionError;
++  *headers_out = response.substr(0, split + 4);
++  const std::string_view body = std::string_view(response).substr(split + 4);
++  // A chunked body is joined up.
++  std::string lower = *headers_out;
++  std::transform(lower.begin(), lower.end(), lower.begin(),
++                 [](char c) { return char(std::tolower(uint8_t(c))); });
++  if (lower.find("transfer-encoding: chunked") != std::string::npos) {
++    std::string_view in = body;
++    while (!in.empty()) {
++      const size_t eol = in.find("\r\n");
++      if (eol == std::string_view::npos) break;
++      const size_t size = std::strtoul(std::string(in.substr(0, eol)).c_str(), nullptr, 16);
++      in.remove_prefix(eol + 2);
++      if (!size || size > in.size()) break;
++      body_out->insert(body_out->end(), in.begin(), in.begin() + size);
++      in.remove_prefix(std::min(in.size(), size + 2));
++    }
++  } else {
++    body_out->assign(body.begin(), body.end());
++  }
++  return 0;
++#else
++  return kWinHttpCannotConnect;
++#endif
++}
++
++std::optional<std::string_view> FindHeader(std::string_view text, std::string_view name,
++                                           bool has_status_line, uint32_t index) {
++  bool first = true;
++  while (!text.empty()) {
++    const size_t end = text.find("\r\n");
++    std::string_view line = text.substr(0, end);
++    text = end == std::string_view::npos ? std::string_view() : text.substr(end + 2);
++    if (std::exchange(first, false) && has_status_line) continue;
++    const size_t colon = line.find(':');
++    if (colon == std::string_view::npos) continue;
++    std::string_view key = line.substr(0, colon);
++    while (!key.empty() && key.back() == ' ') key.remove_suffix(1);
++    if (!EqualsIgnoreCase(key, name) || index--) continue;
++    std::string_view value = line.substr(colon + 1);
++    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
++    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.remove_suffix(1);
++    return value;
++  }
++  return std::nullopt;
++}
++
++uint32_t StatusCode(std::string_view headers) {
++  const std::string_view line = headers.substr(0, headers.find("\r\n"));
++  const size_t space = line.find(' ');
++  if (space == std::string_view::npos) return 0;
++  return uint32_t(std::strtoul(std::string(line.substr(space + 1, 3)).c_str(), nullptr, 10));
++}
++
++// Decodes a chunked body written so far; true once its last (empty) chunk is there.
++bool DecodeChunked(std::string_view in, std::vector<uint8_t>* out) {
++  out->clear();
++  while (true) {
++    const size_t eol = in.find("\r\n");
++    if (eol == std::string_view::npos) return false;
++    const size_t size = std::strtoul(std::string(in.substr(0, eol)).c_str(), nullptr, 16);
++    in.remove_prefix(eol + 2);
++    if (!size) return true;
++    if (in.size() < size + 2) return false;
++    out->insert(out->end(), in.begin(), in.begin() + size);
++    in.remove_prefix(size + 2);
++  }
++}
++
++// Sends the request to the local server once its whole body is here and queues what came back.
++void Complete(State& state, Handle& entry, uint32_t request) {
++  const uint32_t error = Exchange(entry, &entry.response_headers, &entry.response_body);
++  if (error) {
++    REXKRNL_WARN("XHttp: {} {} failed ({})", entry.verb, entry.object_name, error);
++    QueueError(state, entry, request, kApiReceiveResponse, error);
++    return;
++  }
++  REXKRNL_WARN("XHttp: {} {} ({} bytes) -> {} ({} bytes)", entry.verb, entry.object_name,
++               entry.body.size(), StatusCode(entry.response_headers), entry.response_body.size());
++  Notification n{};
++  n.status = kStatusHeadersAvailable;
++  Queue(state, entry, request, std::move(n));
++}
++
++}  // namespace
++
++u32 NetDll_XHttpStartup_entry(u32 caller, u32 reserved, u32 reserved_ptr) {
++  if (!REXCVAR_GET(xlive_local)) return 0;
++  REXKRNL_WARN("XHttpStartup (local Xbox Live)");
++  XThread::SetLastError(0);
++  return 1;
++}
++
++u32 NetDll_XHttpShutdown_entry(u32 caller) {
++  XThread::SetLastError(0);
++  return 1;
++}
++
++u32 NetDll_XHttpOpen_entry(u32 caller, mapped_string user_agent, u32 access_type,
++                           mapped_string proxy_name, mapped_string proxy_bypass, u32 flags) {
++  auto& state = GetState();
++  std::lock_guard lock(state.mutex);
++  const uint32_t session = Create(state, Type::kSession, 0);
++  if (session) {
++    state.handles.at(session).user_agent = GuestString(user_agent.host_address());
++    XThread::SetLastError(0);
++  }
++  return session;
++}
++
++u32 NetDll_XHttpConnect_entry(u32 caller, u32 session, mapped_string server_name, u16 port,
++                              u32 flags) {
++  auto& state = GetState();
++  std::lock_guard lock(state.mutex);
++  if (!Find(state, session, Type::kSession)) return 0;
++  const std::string server = GuestString(server_name.host_address(), 0x100);
++  if (server.empty()) {
++    XThread::SetLastError(kErrorInvalidParameter);
++    return 0;
++  }
++  // Only this machine's services: nothing else is reachable.
++  if (!XLiveLocalHost(server) && server != "127.0.0.1" && server != "localhost") {
++    REXKRNL_WARN("XHttp: refusing {} (not a local service)", server);
++    XThread::SetLastError(kWinHttpCannotConnect);
++    return 0;
++  }
++  const bool secure = (flags & 0x00800000) != 0;
++  const uint32_t connect = Create(state, Type::kConnect, session);
++  if (!connect) return 0;
++  Handle& entry = state.handles.at(connect);
++  entry.server = server;
++  // There's no TLS here: the local server answers both on its one port.
++  entry.port = port ? port : 80;
++  if (secure && entry.port == 443) entry.port = 80;
++  XThread::SetLastError(0);
++  return connect;
++}
++
++u32 NetDll_XHttpOpenRequest_entry(u32 caller, u32 connect, mapped_string verb,
++                                  mapped_string object_name, mapped_string version,
++                                  mapped_string referrer, u32 accept_types, u32 flags) {
++  auto& state = GetState();
++  std::lock_guard lock(state.mutex);
++  Handle* owner = Find(state, connect, Type::kConnect);
++  if (!owner) return 0;
++  if (owner->open_request) {
++    XThread::SetLastError(kErrorAlreadyExists);
++    return 0;
++  }
++  if (!object_name || *object_name.host_address() != '/') {
++    XThread::SetLastError(kErrorInvalidParameter);
++    return 0;
++  }
++  const uint32_t request = Create(state, Type::kRequest, connect);
++  if (!request) return 0;
++  Handle& entry = state.handles.at(request);
++  entry.verb = verb && *verb.host_address() ? GuestString(verb.host_address()) : "GET";
++  entry.object_name = GuestString(object_name.host_address(), 0x10000);
++  state.handles.at(connect).open_request = request;
++  XThread::SetLastError(0);
++  return request;
++}
++
++u32 NetDll_XHttpCloseHandle_entry(u32 caller, u32 handle) {
++  auto& state = GetState();
++  std::vector<Notification> closing;
++  {
++    std::lock_guard lock(state.mutex);
++    auto it = state.handles.find(handle);
++    if (it == state.handles.end()) {
++      XThread::SetLastError(kErrorInvalidHandle);
++      return 0;
++    }
++    Handle entry = std::move(it->second);
++    state.handles.erase(it);
++    for (auto& [child, child_entry] : state.handles) {
++      if (child_entry.parent == handle) child_entry.parent = 0;
++      if (entry.type == Type::kSession && child_entry.session == handle) child_entry.session = 0;
++    }
++    if (entry.type == Type::kSession) {
++      state.pending.erase(handle);
++    } else if (auto queue = state.pending.find(entry.session); queue != state.pending.end()) {
++      std::erase_if(queue->second, [&](const Notification& n) { return n.handle == handle; });
++    }
++    if (entry.type == Type::kRequest) {
++      if (auto c = state.handles.find(entry.parent);
++          c != state.handles.end() && c->second.open_request == handle)
++        c->second.open_request = 0;
++    }
++    if (!entry.callback || !(entry.notify_flags & kStatusHandleClosing)) {
++      REX_KERNEL_MEMORY()->SystemHeapFree(handle);
++    } else {
++      Notification n{};
++      n.handle = handle;
++      n.serial = entry.serial;
++      n.status = kStatusHandleClosing;
++      n.info = handle + 4;
++      n.info_length = 4;
++      n.callback = entry.callback;
++      n.context = entry.context;
++      closing.push_back(std::move(n));
++    }
++  }
++  RunCallbacks(state, closing);
++  XThread::SetLastError(0);
++  return 1;
++}
++
++u32 NetDll_XHttpSetStatusCallback_entry(u32 caller, u32 handle, u32 callback, u32 notify_flags,
++                                        u32 reserved) {
++  auto& state = GetState();
++  std::lock_guard lock(state.mutex);
++  auto it = state.handles.find(handle);
++  if (it == state.handles.end()) {
++    XThread::SetLastError(kWinHttpIncorrectHandleType);
++    return 0;
++  }
++  const uint32_t previous = it->second.callback;
++  it->second.callback = callback;
++  it->second.notify_flags = notify_flags;
++  XThread::SetLastError(0);
++  return previous;
++}
++
++u32 NetDll_XHttpDoWork_entry(u32 caller, u32 session, u32 max_wait_ms) {
++  auto& state = GetState();
++  std::vector<Notification> notifications;
++  {
++    std::lock_guard lock(state.mutex);
++    if (!Find(state, session, Type::kSession)) return 0;
++    if (auto it = state.pending.find(session); it != state.pending.end()) {
++      notifications.assign(std::make_move_iterator(it->second.begin()),
++                           std::make_move_iterator(it->second.end()));
++      state.pending.erase(it);
++    }
++  }
++  if (notifications.empty() && max_wait_ms) {
++    if (auto* thread = XThread::GetCurrentThread()) {
++      const uint32_t wait_ms = std::min<uint32_t>(max_wait_ms, 10);
++      thread->Delay(0, 0, uint64_t(-int64_t(wait_ms) * 10000));
++    }
++  }
++  RunCallbacks(state, notifications);
++  XThread::SetLastError(0);
++  return 1;
++}
++
++u32 NetDll_XHttpSendRequest_entry(u32 caller, u32 request, mapped_string headers,
++                                  u32 headers_length, mapped_void optional, u32 optional_length,
++                                  u32 total_length, u32 context) {
++  auto& state = GetState();
++  std::lock_guard lock(state.mutex);
++  Handle* entry = Find(state, request, Type::kRequest);
++  if (!entry) return 0;
++  if (optional_length && !optional) {
++    XThread::SetLastError(kErrorInvalidParameter);
++    return 0;
++  }
++  std::string header_text;
++  if (headers) {
++    const char* text = headers.host_address();
++    header_text = headers_length == uint32_t(-1) ? GuestString(text, 0x10000)
++                                                 : std::string(text, strnlen(text, headers_length));
++  }
++  entry->body.clear();
++  if (optional && optional_length) {
++    const uint8_t* data = optional.as<const uint8_t*>();
++    entry->body.assign(data, data + optional_length);
++  }
++  entry->serial = state.next_serial++;
++  entry->sent = true;
++  entry->send_complete = entry->receiving = entry->headers_available = false;
++  entry->upload_remaining = total_length > optional_length ? total_length - optional_length : 0;
++  entry->open_upload = total_length == 0;
++  entry->context = context;
++  entry->request_headers = std::move(header_text);
++  {
++    std::string lower = entry->request_headers;
++    std::transform(lower.begin(), lower.end(), lower.begin(),
++                   [](char c) { return char(std::tolower(uint8_t(c))); });
++    entry->chunked = lower.find("transfer-encoding: chunked") != std::string::npos;
++  }
++  entry->upload_done = !entry->chunked && !entry->upload_remaining;
++  entry->chunked_raw.clear();
++  entry->response_headers.clear();
++  entry->response_body.clear();
++  entry->read_offset = 0;
++  REXKRNL_WARN("XHttp: {} http://{}:{}{} ({} bytes{})", entry->verb, entry->server, entry->port,
++               entry->object_name, entry->body.size(),
++               entry->upload_remaining ? " + " + std::to_string(entry->upload_remaining) : "");
++  Notification n{};
++  n.status = kStatusSendRequestComplete;
++  n.bytes = uint32_t(entry->body.size());
++  Queue(state, *entry, request, std::move(n));
++  XThread::SetLastError(0);
++  return 1;
++}
++
++u32 NetDll_XHttpWriteData_entry(u32 caller, u32 request, mapped_void buffer, u32 length,
++                                mapped_u32 bytes_written) {
++  auto& state = GetState();
++  std::lock_guard lock(state.mutex);
++  Handle* entry = Find(state, request, Type::kRequest);
++  if (!entry) return 0;
++  // A title may ask for the response before it writes the body (the 360's XHttp allows it); the
++  // response then follows the last write.
++  if (!entry->sent || entry->upload_done ||
++      (!entry->chunked && !entry->open_upload && length > entry->upload_remaining)) {
++    REXKRNL_WARN("XHttp: write of {} bytes refused ({} left)", length, entry->upload_remaining);
++    XThread::SetLastError(kWinHttpIncorrectHandleState);
++    return 0;
++  }
++  if (!buffer || !length) {
++    XThread::SetLastError(kErrorInvalidParameter);
++    return 0;
++  }
++  const uint8_t* data = buffer.as<const uint8_t*>();
++  if (entry->chunked) {
++    entry->chunked_raw.append(reinterpret_cast<const char*>(data), length);
++    entry->upload_done = DecodeChunked(entry->chunked_raw, &entry->body);
++  } else {
++    entry->body.insert(entry->body.end(), data, data + length);
++    if (!entry->open_upload) {
++      entry->upload_remaining -= length;
++      entry->upload_done = !entry->upload_remaining;
++    }
++  }
++  Notification n{};
++  n.status = kStatusWriteComplete;
++  n.info = request + 0x10;
++  n.info_length = 4;
++  n.bytes = length;
++  Queue(state, *entry, request, std::move(n));
++  if (entry->receiving && entry->upload_done) Complete(state, *entry, request);
++  XThread::SetLastError(0);
++  return 1;
++}
++
++u32 NetDll_XHttpReceiveResponse_entry(u32 caller, u32 request, u32 reserved) {
++  auto& state = GetState();
++  std::lock_guard lock(state.mutex);
++  Handle* entry = Find(state, request, Type::kRequest);
++  if (!entry) return 0;
++  if (!entry->sent || entry->receiving) {
++    REXKRNL_WARN("XHttp: receive in the wrong state");
++    XThread::SetLastError(kWinHttpIncorrectHandleState);
++    return 0;
++  }
++  entry->receiving = true;
++  // The local server answers at once, so the exchange happens here (or after the last write); what
++  // it got arrives with the next XHttpDoWork as it would from the network.
++  // An open upload with no chunk framing ends when the response is asked for.
++  if (entry->open_upload && !entry->chunked) entry->upload_done = true;
++  if (entry->upload_done) Complete(state, *entry, request);
++  XThread::SetLastError(0);
++  return 1;
++}
++
++u32 NetDll_XHttpReadData_entry(u32 caller, u32 request, mapped_void buffer, u32 length,
++                               mapped_u32 bytes_read) {
++  auto& state = GetState();
++  std::lock_guard lock(state.mutex);
++  Handle* entry = Find(state, request, Type::kRequest);
++  if (!entry) return 0;
++  if (!buffer && length) {
++    XThread::SetLastError(kErrorInvalidParameter);
++    return 0;
++  }
++  if (!entry->receiving || entry->response_headers.empty()) {
++    XThread::SetLastError(kWinHttpIncorrectHandleState);
++    return 0;
++  }
++  const size_t left = entry->response_body.size() - entry->read_offset;
++  const size_t count = std::min<size_t>(left, length);
++  Notification n{};
++  n.status = kStatusReadComplete;
++  n.info = buffer.guest_address();
++  n.info_length = uint32_t(count);
++  n.data.assign(entry->response_body.begin() + entry->read_offset,
++                entry->response_body.begin() + entry->read_offset + count);
++  entry->read_offset += count;
++  Queue(state, *entry, request, std::move(n));
++  XThread::SetLastError(0);
++  return 1;
++}
++
++u32 NetDll_XHttpQueryHeaders_entry(u32 caller, u32 request, u32 info_level, mapped_string name,
++                                   mapped_void buffer, mapped_u32 buffer_length_ptr,
++                                   mapped_u32 index_ptr) {
++  if (!buffer_length_ptr) {
++    XThread::SetLastError(kErrorInvalidParameter);
++    return 0;
++  }
++  const uint32_t level = info_level & 0xFFFF;
++  const uint32_t modifiers = info_level & 0xFFFF0000;
++  auto& state = GetState();
++  std::lock_guard lock(state.mutex);
++  Handle* entry = Find(state, request, Type::kRequest);
++  if (!entry) return 0;
++  if (!entry->headers_available) {
++    XThread::SetLastError(kWinHttpIncorrectHandleState);
++    return 0;
++  }
++  uint8_t* out = buffer.as<uint8_t*>();
++  // A null buffer asks for the size, whatever the length says.
++  uint32_t capacity = buffer ? uint32_t(*buffer_length_ptr) : 0;
++  const std::string_view text = entry->response_headers;
++  if (level == kQueryStatusCode) {
++    if (capacity < 4) {
++      *buffer_length_ptr = 4;
++      XThread::SetLastError(kErrorInsufficientBuffer);
++      return 0;
++    }
++    StoreBE32(out, StatusCode(text));
++    *buffer_length_ptr = 4;
++    XThread::SetLastError(0);
++    return 1;
++  }
++  std::optional<std::string_view> value;
++  bool raw = false;
++  if (level == kQueryRawHeadersCrlf) {
++    value = text;
++    raw = true;
++  } else if (level == kQueryCustom) {
++    const uint32_t index = index_ptr ? uint32_t(*index_ptr) : 0;
++    value = FindHeader(text, name ? std::string_view(name.host_address()) : "", true, index);
++  } else if (level < std::size(kQueryHeaderNames) && kQueryHeaderNames[level]) {
++    value = FindHeader(text, kQueryHeaderNames[level], true, 0);
++  } else {
++    XThread::SetLastError(kWinHttpInvalidOption);
++    return 0;
++  }
++  if (!value) {
++    XThread::SetLastError(kWinHttpHeaderNotFound);
++    return 0;
++  }
++  if (modifiers & kQueryFlagNumber) {
++    if (capacity < 4) {
++      *buffer_length_ptr = 4;
++      XThread::SetLastError(kErrorInsufficientBuffer);
++      return 0;
++    }
++    const uint64_t number = std::strtoull(std::string(*value).c_str(), nullptr, 10);
++    if (capacity >= 8) {
++      StoreBE64(out, number);
++      *buffer_length_ptr = 8;
++    } else {
++      StoreBE32(out, uint32_t(number));
++      *buffer_length_ptr = 4;
++    }
++  } else {
++    const uint32_t needed = uint32_t(value->size()) + 1;
++    if (capacity < needed) {
++      *buffer_length_ptr = needed;
++      XThread::SetLastError(kErrorInsufficientBuffer);
++      return 0;
++    }
++    std::memcpy(out, value->data(), value->size());
++    out[value->size()] = 0;
++    *buffer_length_ptr = raw ? needed - 1 : needed;
++  }
++  XThread::SetLastError(0);
++  return 1;
++}
++
++// ---- The rest of signing in to Xbox Live ----
++
++// XAuth hands out the tokens titles show their services; with the local server nothing checks
++// them, so starting it just succeeds.
++u32 XampXAuthStartup_entry(mapped_u32 settings) {
++  REXKRNL_WARN("XampXAuthStartup ({})", REXCVAR_GET(xlive_local) ? "local Xbox Live" : "offline");
++  return REXCVAR_GET(xlive_local) ? 0 : 0x80158406;
++}
++u32 XampXAuthShutdown_entry(mapped_u32 count) {
++  if (count) *count = 0;
++  return 0;
++}
++u32 XampXAuthGetTitleBuffer_entry() { return 0; }
++
++// The security gateway the console is logged on through: SGADDR {ina, spi, xbox id, reserved}.
++u32 NetDll_XnpLogonGetStatus_entry(u32 caller, mapped_void sgaddr, mapped_u32 error) {
++  if (sgaddr) {
++    uint8_t* p = sgaddr.as<uint8_t*>();
++    std::memset(p, 0, 20);
++    if (REXCVAR_GET(xlive_local)) {
++      const uint32_t loopback = htonl(INADDR_LOOPBACK);
++      std::memcpy(p, &loopback, 4);
++      StoreBE32(p + 4, 1);
++      StoreBE64(p + 8, 0x0009000000BA5E01ull);
++    }
++  }
++  if (error) *error = 0;
++  return REXCVAR_GET(xlive_local) ? 3 : 0;  // XN_LOGON_STATE online / idle
++}
++
++u32 NetDll_XNetInAddrToServer_entry(u32 caller, u32 ina, mapped_u32 pina) {
++  if (pina) *pina = ina;
++  return 0;
++}
++u32 NetDll_XNetRegisterKey_entry(u32 caller, u32 xnkid, u32 xnkey) { return 0; }
++u32 NetDll_XNetUnregisterKey_entry(u32 caller, u32 xnkid) { return 0; }
++u32 NetDll_XNetUnregisterInAddr_entry(u32 caller, u32 ina) { return 0; }
++
++// struct sockaddr_in on the guest: family (BE u16), port (network order), address.
++u32 NetDll_getsockname_entry(u32 caller, u32 socket_handle, mapped_void name, mapped_u32 len) {
++  if (!REXCVAR_GET(xlive_local)) return uint32_t(-1);
++  if (name && len && *len >= 16) {
++    uint8_t* p = name.as<uint8_t*>();
++    std::memset(p, 0, 16);
++    p[1] = 2;  // AF_INET
++    const uint16_t port = htons(3074);
++    std::memcpy(p + 2, &port, 2);
++    const uint32_t loopback = htonl(INADDR_LOOPBACK);
++    std::memcpy(p + 4, &loopback, 4);
++    *len = 16;
++  }
++  return 0;
++}
++
++u32 XamUserGetAgeGroup_entry(u32 user_index, mapped_u32 age, u32 overlapped) {
++  if (!age) return kErrorInvalidParameter;
++  *age = 2;  // adult
++  return 0;
++}
++u32 XamUserGetMembershipTierFromXUID_entry(u64 xuid) { return 6; }  // Gold
++u32 XamUserGetOnlineCountryFromXUID_entry(u64 xuid) { return 103; }  // United States
++
++}  // namespace xam
++}  // namespace kernel
++}  // namespace rex
++
++REX_EXPORT(__imp__NetDll_XHttpStartup, rex::kernel::xam::NetDll_XHttpStartup_entry)
++REX_EXPORT(__imp__NetDll_XHttpShutdown, rex::kernel::xam::NetDll_XHttpShutdown_entry)
++REX_EXPORT(__imp__NetDll_XHttpOpen, rex::kernel::xam::NetDll_XHttpOpen_entry)
++REX_EXPORT(__imp__NetDll_XHttpConnect, rex::kernel::xam::NetDll_XHttpConnect_entry)
++REX_EXPORT(__imp__NetDll_XHttpOpenRequest, rex::kernel::xam::NetDll_XHttpOpenRequest_entry)
++REX_EXPORT(__imp__NetDll_XHttpCloseHandle, rex::kernel::xam::NetDll_XHttpCloseHandle_entry)
++REX_EXPORT(__imp__NetDll_XHttpSetStatusCallback,
++           rex::kernel::xam::NetDll_XHttpSetStatusCallback_entry)
++REX_EXPORT(__imp__NetDll_XHttpDoWork, rex::kernel::xam::NetDll_XHttpDoWork_entry)
++REX_EXPORT(__imp__NetDll_XHttpSendRequest, rex::kernel::xam::NetDll_XHttpSendRequest_entry)
++REX_EXPORT(__imp__NetDll_XHttpWriteData, rex::kernel::xam::NetDll_XHttpWriteData_entry)
++REX_EXPORT(__imp__NetDll_XHttpReceiveResponse, rex::kernel::xam::NetDll_XHttpReceiveResponse_entry)
++REX_EXPORT(__imp__NetDll_XHttpReadData, rex::kernel::xam::NetDll_XHttpReadData_entry)
++REX_EXPORT(__imp__NetDll_XHttpQueryHeaders, rex::kernel::xam::NetDll_XHttpQueryHeaders_entry)
++REX_EXPORT(__imp__XampXAuthStartup, rex::kernel::xam::XampXAuthStartup_entry)
++REX_EXPORT(__imp__XampXAuthShutdown, rex::kernel::xam::XampXAuthShutdown_entry)
++REX_EXPORT(__imp__XampXAuthGetTitleBuffer, rex::kernel::xam::XampXAuthGetTitleBuffer_entry)
++REX_EXPORT(__imp__NetDll_XnpLogonGetStatus, rex::kernel::xam::NetDll_XnpLogonGetStatus_entry)
++REX_EXPORT(__imp__NetDll_XNetInAddrToServer, rex::kernel::xam::NetDll_XNetInAddrToServer_entry)
++REX_EXPORT(__imp__NetDll_XNetRegisterKey, rex::kernel::xam::NetDll_XNetRegisterKey_entry)
++REX_EXPORT(__imp__NetDll_XNetUnregisterKey, rex::kernel::xam::NetDll_XNetUnregisterKey_entry)
++REX_EXPORT(__imp__NetDll_XNetUnregisterInAddr, rex::kernel::xam::NetDll_XNetUnregisterInAddr_entry)
++REX_EXPORT(__imp__NetDll_getsockname, rex::kernel::xam::NetDll_getsockname_entry)
++REX_EXPORT(__imp__XamUserGetAgeGroup, rex::kernel::xam::XamUserGetAgeGroup_entry)
++REX_EXPORT(__imp__XamUserGetMembershipTierFromXUID,
++           rex::kernel::xam::XamUserGetMembershipTierFromXUID_entry)
++REX_EXPORT(__imp__XamUserGetOnlineCountryFromXUID,
++           rex::kernel::xam::XamUserGetOnlineCountryFromXUID_entry)
 diff --git a/src/system/function_dispatcher.cpp b/src/system/function_dispatcher.cpp
 index bd43109..db721f1 100644
 --- a/src/system/function_dispatcher.cpp
@@ -5025,23 +6394,55 @@ index 754fa13..b1006d6 100644
    if (!std::filesystem::exists(path)) {
      REXSYS_ERROR(
          "GPU plugin '{}' not found at {}. Stage it next to the executable "
+diff --git a/src/system/kernel_state.cpp b/src/system/kernel_state.cpp
+index 697399c..b99dfbd 100644
+--- a/src/system/kernel_state.cpp
++++ b/src/system/kernel_state.cpp
+@@ -42,6 +42,9 @@
+ #include <rex/system/xsemaphore.h>
+ #include <rex/system/xthread.h>
+ #include <rex/system/xtimer.h>
++#include <rex/cvar.h>
++
++REXCVAR_DECLARE(bool, xlive_local);
+ 
+ namespace rex::system {
+ 
+@@ -1106,6 +1109,14 @@ void KernelState::RegisterNotifyListener(XNotifyListener* listener) {
+     listener->EnqueueNotification(0x00000013, 0);
+     listener->EnqueueNotification(0x00000013, 0);
+   }
++  // Local Xbox Live: every listener for Live events hears that the connection is up, as on a
++  // console signed in to Live (EnqueueNotification drops it for listeners without the Live area).
++  if (REXCVAR_GET(xlive_local)) {
++    // XN_LIVE_CONNECTIONCHANGED: XONLINE_S_LOGON_CONNECTION_ESTABLISHED
++    listener->EnqueueNotification(0x02000001, 0x001510F0);
++    // XN_LIVE_LINK_STATE_CHANGED: link up
++    listener->EnqueueNotification(0x02000003, 1);
++  }
+ }
+ 
+ void KernelState::UnregisterNotifyListener(XNotifyListener* listener) {
 diff --git a/src/system/runtime.cpp b/src/system/runtime.cpp
-index c10694c..b40c00f 100644
+index c10694c..bc0d13d 100644
 --- a/src/system/runtime.cpp
 +++ b/src/system/runtime.cpp
-@@ -28,6 +28,8 @@
+@@ -28,6 +28,10 @@
  #include <rex/system/xthread.h>
  #include <rex/thread.h>
  
++REXCVAR_DECLARE(bool, xlive_local);
++
 +REXCVAR_DEFINE_BOOL(mount_gamecache, false, "Storage",
 +                    "Mount gamecache: (GTA V's streaming cache) on <user_data_root>/gamecache");
  REXCVAR_DEFINE_STRING(game_data_root, "", "Runtime", "Override game data path");
  REXCVAR_DEFINE_STRING(user_data_root, "", "Runtime", "Override user data path");
  REXCVAR_DEFINE_STRING(update_data_root, "", "Runtime", "Override update data path");
-@@ -350,6 +352,20 @@ bool Runtime::SetupVfs() {
+@@ -350,7 +354,35 @@ bool Runtime::SetupVfs() {
      REXSYS_DEBUG("  Registered NullDevice for \\Device\\Harddisk0\\{{Partition0,Cache0,Cache1}}");
    }
  
+-  // NOTE: Do NOT register a device for cache: paths
 +  // --mount_gamecache: GTA V opens gamecache:\data\gta5_cache_x.dat (its streaming cache on the
 +  // 360's HDD cache partition). Experiment: give it a writable host folder.
 +  if (REXCVAR_GET(mount_gamecache) && !user_data_root_.empty()) {
@@ -5056,9 +6457,24 @@ index c10694c..b40c00f 100644
 +    }
 +  }
 +
-   // NOTE: Do NOT register a device for cache: paths
++  // Local Xbox Live: online titles cache cloud files on the utility drive (cache:\cloud_*.dat)
++  // and refuse to go online when it is missing. Give it a writable host folder.
++  if (REXCVAR_GET(xlive_local) && !user_data_root_.empty()) {
++    auto util_dir = std::filesystem::absolute(user_data_root_) / "cache";
++    std::error_code ec;
++    std::filesystem::create_directories(util_dir, ec);
++    auto util_mount = "\\Device\\UtilityCache";
++    auto util_device = std::make_unique<rex::filesystem::HostPathDevice>(util_mount, util_dir, false);
++    if (util_device->Initialize() && file_system_->RegisterDevice(std::move(util_device))) {
++      file_system_->RegisterSymbolicLink("cache:", util_mount);
++      REXSYS_INFO("  Mounted {} at cache:", util_dir.string());
++    }
++  }
++
++  // NOTE: Do NOT register a device for cache: paths (unless local Xbox Live, above)
    // Games handle "device not found" gracefully but don't handle actual device
    // errors (like NAME_COLLISION) well. Let cache: fail cleanly.
+ 
 diff --git a/src/system/xam/content_manager.cpp b/src/system/xam/content_manager.cpp
 index bd6c797..57d3f44 100644
 --- a/src/system/xam/content_manager.cpp
@@ -5076,6 +6492,30 @@ index bd6c797..57d3f44 100644
        result.emplace_back(std::move(content_data));
      } else {
        content_data.device_id = device_id;
+diff --git a/src/system/xam/user_profile.cpp b/src/system/xam/user_profile.cpp
+index a77f5e6..2c89a50 100644
+--- a/src/system/xam/user_profile.cpp
++++ b/src/system/xam/user_profile.cpp
+@@ -13,14 +13,19 @@
+ 
+ #include <fmt/format.h>
+ 
++#include <rex/cvar.h>
+ #include <rex/logging.h>
+ #include <rex/system/kernel_state.h>
+ #include <rex/system/xam/user_profile.h>
+ 
++REXCVAR_DECLARE(bool, xlive_local);
++
+ namespace rex {
+ namespace system {
+ namespace xam {
+ 
++uint32_t UserProfile::signin_state() const { return REXCVAR_GET(xlive_local) ? 2 : 1; }
++
+ UserProfile::UserProfile() {
+   // 58410A1F checks the user XUID against a mask of 0x00C0000000000000 (3<<54),
+   // if non-zero, it prevents the user from playing the game.
 diff --git a/src/system/xevent.cpp b/src/system/xevent.cpp
 index c24fbd1..0663781 100644
 --- a/src/system/xevent.cpp
@@ -5095,10 +6535,10 @@ index c24fbd1..0663781 100644
    return 1;
  }
 diff --git a/src/system/xmemory.cpp b/src/system/xmemory.cpp
-index 76cc877..8e12ddb 100644
+index 76cc877..c4a2fc8 100644
 --- a/src/system/xmemory.cpp
 +++ b/src/system/xmemory.cpp
-@@ -13,12 +13,18 @@
+@@ -13,12 +13,21 @@
  #include <cstring>
  #include <utility>
  
@@ -5106,7 +6546,10 @@ index 76cc877..8e12ddb 100644
 +#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
  #include <sys/mman.h>
  #endif
-+#if defined(__linux__) && !defined(__ANDROID__)
++#if defined(__APPLE__)
++#include <TargetConditionals.h>
++#endif
++#if (defined(__linux__) && !defined(__ANDROID__)) || (defined(__APPLE__) && TARGET_OS_OSX)
 +#include <dlfcn.h>
 +#include <execinfo.h>
 +#endif
@@ -5118,7 +6561,7 @@ index 76cc877..8e12ddb 100644
  #include <rex/assert.h>
  #include <rex/chrono/clock.h>
  #include <rex/cvar.h>
-@@ -337,8 +343,15 @@ int Memory::MapViewsMac() {
+@@ -337,8 +346,15 @@ int Memory::MapViewsMac() {
                                             map_info[n].virtual_address_start + 1);
      size_t file_offset = static_cast<size_t>(map_info[n].target_address & granularity_mask);
      void* target_address = mapping_base + map_info[n].virtual_address_start;
@@ -5134,7 +6577,7 @@ index 76cc877..8e12ddb 100644
      if (result == MAP_FAILED || result != target_address) {
        int err = errno;
        REXSYS_ERROR(
-@@ -363,6 +376,27 @@ int Memory::MapViews(uint8_t* mapping_base) {
+@@ -363,6 +379,27 @@ int Memory::MapViews(uint8_t* mapping_base) {
    // 0xE0000000 4 KB offset is emulated via host_address_offset and on the CPU
    // side if system allocation granularity is bigger than 4 KB.
    uint64_t granularity_mask = ~uint64_t(system_allocation_granularity_ - 1);
@@ -5162,7 +6605,7 @@ index 76cc877..8e12ddb 100644
    for (size_t n = 0; n < rex::countof(map_info); n++) {
      views_.all_views[n] = reinterpret_cast<uint8_t*>(rex::memory::MapFileView(
          mapping_, mapping_base + map_info[n].virtual_address_start,
-@@ -547,6 +581,24 @@ bool Memory::AccessViolationCallback(std::unique_lock<std::recursive_mutex> glob
+@@ -547,6 +584,24 @@ bool Memory::AccessViolationCallback(std::unique_lock<std::recursive_mutex> glob
          "Unhandled guest access violation: {} of guest 0x{:08X} (host 0x{:016X}) on thread 0x{:X}",
          is_write ? "write" : "read", virtual_address, reinterpret_cast<uintptr_t>(host_address),
          rex::thread::current_thread_id());
@@ -5172,7 +6615,7 @@ index 76cc877..8e12ddb 100644
 +      REXSYS_ERROR("  guest lr 0x{:08X} sp 0x{:08X} r3 0x{:08X} r31 0x{:08X}", uint32_t(ctx->lr), ctx->r1.u32,
 +                   ctx->r3.u32, ctx->r31.u32);
 +    }
-+#if defined(__linux__) && !defined(__ANDROID__)
++#if (defined(__linux__) && !defined(__ANDROID__)) || (defined(__APPLE__) && TARGET_OS_OSX)
 +    // The host frames (module + offset, symbolize with addr2line/nm): which generated functions.
 +    void* frames[32];
 +    int n = backtrace(frames, 32);

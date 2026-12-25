@@ -7,9 +7,14 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 namespace gtav::native {
+
+// Character portraits are shown with a clear background instead of the black one they are packed with (the crew wheel
+// sets it while it is open; the game's own menus keep the packed picture).
+inline std::atomic<bool> g_clear_portraits{false};
 
 // True when the native renderer is enabled (any mode other than off).
 bool Active();

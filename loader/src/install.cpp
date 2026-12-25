@@ -1412,6 +1412,8 @@ bool LaunchGame(const fs::path& root, std::wstring* error, const std::vector<std
                L"--fullscreen=false",
                L"--gtav_native=on", L"--gtav_fps_limit=0", L"--gpu_skip_rendering=true",
                L"--gpu_skip_rendering_lag_ms=4", L"--vsync=false", L"--gtav_native_vsync=false"};
+  // The online mode on this Mac alone, once its files are there (README, Online).
+  if (fs::exists(data / L"user" / L"online" / L"Missions1.xml", ec)) args.push_back(L"--xlive_local=true");
   args.insert(args.end(), extra.begin(), extra.end());
   // The launcher app quits; the game runs on in its own session, its output in data/logs.
   std::vector<std::string> narrow = NarrowArgs(args);

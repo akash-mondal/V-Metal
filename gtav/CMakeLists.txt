@@ -47,6 +47,48 @@ set(GTAV_SOURCES
     src/cutscene_audio_fix.cpp
     src/crash_guards.cpp
     src/script_timer_fix.cpp
+    src/online_local.cpp
+    src/online_bots.cpp
+    src/online_bots_armwrestling.cpp
+    src/online_bots_assault.cpp
+    src/online_bots_capture.cpp
+    src/online_bots_coop.cpp
+    src/online_bots_crew.cpp
+    src/online_bots_darts.cpp
+    src/online_bots_errands.cpp
+    src/online_bots_escort.cpp
+    src/online_bots_fight.cpp
+    src/online_bots_air.cpp
+    src/online_bots_gang.cpp
+    src/online_bots_golf.cpp
+    src/online_bots_hands.cpp
+    src/online_bots_jobs.cpp
+    src/online_bots_heist.cpp
+    src/online_bots_swap.cpp
+    src/online_bots_impromptu.cpp
+    src/online_bots_mission.cpp
+    src/online_bots_move.cpp
+    src/online_bots_parachute.cpp
+    src/online_bots_people.cpp
+    src/online_bots_pilot.cpp
+    src/online_bots_lift.cpp
+    src/online_bots_wayout.cpp
+    src/online_bots_world.cpp
+    src/online_bots_race.cpp
+    src/online_bots_race_items.cpp
+    src/online_bots_race_pairs.cpp
+    src/online_bots_range.cpp
+    src/online_bots_roam.cpp
+    src/online_bots_sprint.cpp
+    src/online_bots_playlist.cpp
+    src/online_bots_survival.cpp
+    src/online_bots_tennis.cpp
+    src/online_bots_versus.cpp
+    src/online_bots_work.cpp
+    src/online_missing.cpp
+    src/online_server.cpp
+    src/touch_prompts.cpp
+    src/touch_work.cpp
     src/pc_controls.cpp
     src/bug_report.cpp
     src/frame_limit.cpp

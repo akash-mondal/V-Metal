@@ -12,6 +12,7 @@ final class TouchHost: NSObject {
     static var shared: TouchHost?
 
     private let controls = TouchControlsView(frame: .zero)
+    private let work = WorkView(frame: .zero)
     private let cutsceneLayer = UIView()
     private let skip = UIButton(type: .system)
     private let gyro = GyroInput()
@@ -38,6 +39,10 @@ final class TouchHost: NSObject {
         controls.openSettings = { VMOpenSettings() }
         controls.hintsChanged = { line in VMLog(line) }
         view.addSubview(controls)
+        work.translatesAutoresizingMaskIntoConstraints = false
+        work.alpha = 0
+        work.isHidden = true
+        view.addSubview(work)
 
         // Cutscenes: an invisible layer takes taps; the first shows Skip, which then sends the skip.
         cutsceneLayer.translatesAutoresizingMaskIntoConstraints = false
@@ -65,6 +70,10 @@ final class TouchHost: NSObject {
             controls.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             controls.topAnchor.constraint(equalTo: view.topAnchor),
             controls.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            work.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            work.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            work.topAnchor.constraint(equalTo: view.topAnchor),
+            work.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             cutsceneLayer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             cutsceneLayer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             cutsceneLayer.topAnchor.constraint(equalTo: view.topAnchor),
@@ -115,6 +124,7 @@ final class TouchHost: NSObject {
         // again when it is recreated: keep the controls above it.
         if let parent = controls.superview, parent.subviews.last !== cutsceneLayer {
             parent.bringSubviewToFront(controls)
+            parent.bringSubviewToFront(work)
             parent.bringSubviewToFront(cutsceneLayer)
             VMLog("Touch controls: moved above the game view")
         }
@@ -126,11 +136,15 @@ final class TouchHost: NSObject {
         // Fades, cutscenes and no player in the world: nothing to control.
         let away = status & (4 | 16) != 0
         let pauseMenu = VMPauseMenuActive()
-        let active = enabled && !controller && !settingsOpen && (!away || pauseMenu)
+        // A button list over a faded screen (a result, a vote) still waits for its buttons.
+        var one = PGPrompt()
+        let listed = away && !cutscene && !pauseMenu && status & 16 == 0 && PGReadPrompts(&one, 1) > 0
+        let active = enabled && !controller && !settingsOpen && (!away || pauseMenu || listed)
         if active != shown {
             shown = active
             controls.reset(publish: false)
             fade(controls, to: active)
+            fade(work, to: active)
         }
         let skipLayer = enabled && !controller && !settingsOpen && cutscene && !pauseMenu
         if skipLayer != !cutsceneLayer.isHidden {
@@ -149,8 +163,10 @@ final class TouchHost: NSObject {
             controls.updateContext(vehicle: vehicle, pauseMenu: pauseMenu)
             controls.updateHints(PGReadControlHints(vehicle))
             controls.updateMissionInputs { PGInputPolledWithin($0, 700) != 0 }
+            showWork(pauseMenu: pauseMenu, listed: listed, vehicle: vehicle)
             state = controls.padState(elapsed: elapsed)
-            gyroAim(&state, onFoot: vehicle == 0, elapsed: elapsed)
+            if !work.takesOver { gyroAim(&state, onFoot: vehicle == 0, elapsed: elapsed) }
+            state.merge(work.padState(elapsed: elapsed))
             let summary = "\(controls.context) status \(status)"
             if summary != lastSummary { lastSummary = summary; VMLog("Touch layout: \(summary)") }
         } else {
@@ -158,6 +174,37 @@ final class TouchHost: NSObject {
         }
         if now < skipPressUntil { state.buttons |= 64 | 8192 }
         PGUpdateVirtualPad(state)
+    }
+
+    /// What the game asks for now, in its own words (WorkView).
+    private func showWork(pauseMenu: Bool, listed: Bool, vehicle: UInt32) {
+        func read(_ from: (UnsafeMutablePointer<PGPrompt>, Int32) -> Int32) -> [WorkView.Prompt] {
+            var raw = [PGPrompt](repeating: PGPrompt(), count: 16)
+            let n = Int(from(&raw, 16))
+            return raw.prefix(n).map { one in
+                WorkView.Prompt(icon: one.icon, icon2: one.icon2, text: withUnsafeBytes(of: one.text) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) })
+            }
+        }
+        let now = PGReadWork()
+        var moment = WorkView.Moment()
+        moment.list = read(PGReadPrompts)
+        moment.help = read(PGReadHelpPrompts)
+        moment.work = now.kind
+        moment.step = now.step
+        if Int(now.kind) == PGWorkRace { moment.item = Int32(now.value.0) }
+        let lobby = Int(now.kind) == PGWorkLobby
+        if lobby { moment.item = Int32(now.value.2) }
+        moment.menu = pauseMenu
+        controls.online = now.online
+        controls.crew = now.crew
+        controls.showsOff = lobby && (now.step == 25 || now.step == 30)
+        controls.rowChanges = lobby && now.value.1 != 0
+        moment.waiting = controls.showingPrompt || listed
+        moment.passenger = PGReadControlHints(vehicle).passenger
+        moment.covered = controls.covered.rawValue
+        work.update(moment, work: now)
+        controls.yields = work.takesOver
+        controls.worded = work.worded
     }
 
     private func gyroAim(_ state: inout PGPadState, onFoot: Bool, elapsed: Double) {

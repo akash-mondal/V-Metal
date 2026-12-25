@@ -2000,6 +2000,13 @@ struct ResolvedTexture {
   std::unique_ptr<RenderTextureView> bc1_view;
   uint32_t bc1_descriptor = 0;
   uint64_t bc1_serial = 0, bc1_dump_frame = ~0ull;
+  std::unique_ptr<RenderTexture> portrait;  // a packed portrait as it was before the packing (KeepPortrait)
+  std::unique_ptr<RenderTextureView> portrait_view;
+  uint32_t portrait_descriptor = 0, portrait_size = 0;
+  uint64_t portrait_serial = 0;
+  std::unique_ptr<RenderTextureView> swapped_view;  // with red and blue changed round
+  RenderTexture* swapped_of = nullptr;
+  uint32_t swapped_descriptor = 0;
   std::unordered_map<uint32_t, std::pair<std::unique_ptr<RenderTextureView>, std::unique_ptr<RenderFramebuffer>>>
       subresource_targets;  // key: face << 8 | level
 };
@@ -5721,8 +5728,46 @@ struct Backend::Impl {
 
   uint32_t bc1_alias_count = 0, bc1_logged = 0;
 
+  // The character portraits are drawn into an 8_8_8_8 picture with a clear background, which the game then packs into
+  // DXT1 (the resolve TryBC1Resolve reads), without the background's transparency. The picture before the packing is
+  // kept beside it, for whoever wants the bare head (g_clear_portraits).
+  ResolvedTexture* portrait_source = nullptr;  // the last small square 8_8_8_8 resolve a draw read, and when
+  uint64_t portrait_source_frame = ~0ull;
+  uint32_t portraits_logged = 0;
+  void KeepPortrait(RenderCommandList* list, ResolvedTexture& packed, uint32_t address) {
+    if (!portrait_source || portrait_source_frame != frame || !portrait_source->texture || portrait_source == &packed) return;
+    ResolvedTexture& from = *portrait_source;
+    if (!packed.portrait || packed.portrait_size != from.width) {
+      if (packed.portrait) dead_textures.push_back(std::move(packed.portrait));
+      if (packed.portrait_view) dead_views.push_back(std::move(packed.portrait_view));
+      if (packed.portrait_descriptor) pending_free_descriptors.push_back(packed.portrait_descriptor);
+      packed.portrait_descriptor = AllocDescriptor();
+      if (packed.portrait_descriptor < kFirstTextureDescriptor) return void(packed.portrait_descriptor = 0);
+      packed.portrait = device->createTexture(RenderTextureDesc::Texture2D(from.width, from.height, 1, from.format));
+      packed.portrait_view = packed.portrait->createTextureView(RenderTextureViewDesc::Texture2D(from.format));
+      packed.portrait_size = from.width;
+      texture_set->setTexture(packed.portrait_descriptor, packed.portrait.get(), RenderTextureLayout::SHADER_READ,
+                              packed.portrait_view.get());
+    }
+    InvalidateDrawState();
+    list->setFramebuffer(nullptr);
+    bound_fb = nullptr;
+    Transition(list, from.texture.get(), RenderTextureLayout::COPY_SOURCE);
+    Transition(list, packed.portrait.get(), RenderTextureLayout::COPY_DEST);
+    list->copyTextureRegion(RenderTextureCopyLocation::Subresource(packed.portrait.get()),
+                            RenderTextureCopyLocation::Subresource(from.texture.get()));
+    Transition(list, packed.portrait.get(), RenderTextureLayout::SHADER_READ);
+    Transition(list, from.texture.get(), RenderTextureLayout::SHADER_READ);
+    packed.portrait_serial = packed.serial;
+    if (portraits_logged++ < 16)
+      REXLOG_INFO("[portrait] {:08X} kept before packing: {}x{} format {}", address, from.width, from.height, uint32_t(from.format));
+  }
+
   uint32_t TryBC1Resolve(RenderCommandList* list, uint32_t address, ResolvedTexture& r,
                          const uint32_t words[6]) {
+    if (g_clear_portraits.load(std::memory_order_relaxed) && r.portrait && r.portrait_serial == r.serial &&
+        r.width == 16 && r.height == 16)
+      return r.portrait_descriptor;
 #if GTAV_MOBILE
     // iPhone: where its GPU samples BC1 (the player's headshot in the pause menu, else noise).
     static const bool bc1 = metalfx::SupportsBC();
@@ -5822,6 +5867,25 @@ struct Backend::Impl {
       const uint32_t requested_width = (words[2] & 0x1FFF) + 1;
       const uint32_t requested_height = ((words[2] >> 13) & 0x1FFF) + 1;
       const uint32_t resolved_format = r->fetch_words[1] & 0x3F;
+      if (resolved_format == 6 && fetch_format == 6 && (r->width == 64 || r->width == 128) && r->height == r->width &&
+          r->scale == 1.0f && !r->depth_copy && r->layers == 1 && r->mips == 1)
+        portrait_source = r, portrait_source_frame = frame;  // (KeepPortrait)
+      // The see-through portraits (REGISTER_PEDHEADSHOT_TRANSPARENT): asked for as DXT5 or DXT1, but what is there is
+      // the picture as it was drawn, 8_8_8_8 and with red and blue changed round for the packing.
+      if ((fetch_format == 20 || fetch_format == 18) && resolved_format == 6 && requested_width == 64 && !r->depth_copy && r->layers == 1 && r->mips == 1 &&
+          r->width == requested_width && r->height == requested_height) {
+        if (!r->swapped_view || r->swapped_of != r->texture.get()) {
+          RenderTextureViewDesc view = RenderTextureViewDesc::Texture2D(r->format);
+          view.componentMapping = RenderComponentMapping(RenderSwizzle::B, RenderSwizzle::G, RenderSwizzle::R, RenderSwizzle::A);
+          if (r->swapped_descriptor < kFirstTextureDescriptor) r->swapped_descriptor = AllocDescriptor();
+          if (r->swapped_descriptor < kFirstTextureDescriptor) return null_lookups++, kNull2D;
+          r->swapped_view = r->texture->createTextureView(view), r->swapped_of = r->texture.get();
+          texture_set->setTexture(r->swapped_descriptor, r->texture.get(), RenderTextureLayout::SHADER_READ, r->swapped_view.get());
+        }
+        Transition(list, r->texture.get(), RenderTextureLayout::SHADER_READ);
+        if (resolved) *resolved = r->texture.get();
+        return r->swapped_descriptor;
+      }
       const bool reject_resolve = REXCVAR_GET(gtav_native_strict_dxt1_resolve) && fetch_format == 18 &&
                                   (resolved_format != fetch_format || r->width != requested_width ||
                                    r->height != requested_height);
@@ -10148,6 +10212,7 @@ struct Backend::Impl {
                               RenderTextureCopyLocation::Subresource(src->texture.get()), px, py, 0, &box);
     }
     if (!in_pass) Transition(list, dst.texture.get(), RenderTextureLayout::SHADER_READ);
+    if (!in_pass && dw == 16 && dh == 16 && dst_format == RenderFormat::R16G16B16A16_SNORM) KeepPortrait(list, dst, base);
     if (writeback_resolves && !depth_resolve) QueueWriteback(list, dst, base);
     if (dumping) {
       dump_log += fmt::format("resolve #{} target {} flags={:X} src={} -> {:08X} L{} F{} {}x{} rect={}:{},{}-{},{} point={}:{},{} "
