@@ -232,10 +232,18 @@ void RoadTo(const Game& g, Bot& bot, const Vec& to, float speed, uint32_t now, c
     if (int32_t(now - bot.backing_until) < 0) return;
     bot.backing_until = 0, bot.looked_at = now, bot.was_at = at, bot.doing = Doing::kNothing;
   }
+  // Near it, and the roads do not get them there: over the ground.
+  if (!middle && Distance2D(at, to) < 170.0f && (bot.detour >= 3 || LooksForWayOut(bot) || OnWayOut(bot)) && WayOut(g, bot, to, now)) {
+    bot.looked_at = now, bot.was_at = at;
+    return;
+  }
   // Backed off once and up against the next thing a little further on: that is not getting on either.
   struct Still {
     Vec at, round;  // round: where it began to go to and fro
     uint32_t since = 0, seen_at = 0, round_since = 0;
+    Vec put;  // where they have been set down last
+    uint32_t put_at = 0;
+    int again = 0;
   };
   static std::array<Still, kMaxPlayers> stills;
   Still& still = stills[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
@@ -272,16 +280,36 @@ void RoadTo(const Game& g, Bot& bot, const Vec& to, float speed, uint32_t now, c
         REXLOG_WARN("[online] {} HELPED back to the middle of the tunnel, {:.0f} m", bot.name, Distance(*middle, at));
       } else if (g.Call(kGetClosestVehicleNodeWithHeading, {F(at.x), F(at.y), F(at.z), out, out + 12, 1, F(3.0f), 0})) {
         Vec node{AsFloat(rd(g.base, out)), AsFloat(rd(g.base, out + 4)), AsFloat(rd(g.base, out + 8))};
+        float along = AsFloat(rd(g.base, out + 12));
         bool there = Distance(node, at) < 60.0f;
-        if (std::fabs(node.z - at.z) > 9.0f) {  // the street above, and they are down in the canal: a little further on in there
+        // Stuck again right where they have been put: a point of the road farther on, and farther each time.
+        still.again = still.put_at && now - still.put_at < 120000 && Distance(at, still.put) < 45.0f ? std::min(still.again + 1, 5) : 0;
+        // Nor onto a path through the woods, which the map has as a road that nobody drives on: only when there is no other.
+        constexpr uint32_t kGetNthClosestNode = 0x82CE4C78, kGetNodeProperties = 0x82CE4D40;  // the first with its heading
+        const float least = 45.0f * float(still.again);
+        const bool below = std::fabs(node.z - at.z) > 9.0f;  // down in the canal
+        for (uint32_t nth = 1, others = 0; nth < 90; nth++) {
+          if (!g.Call(kGetNthClosestNode, {F(at.x), F(at.y), F(at.z), nth, out, out + 12, out + 16, 1, F(3.0f), 0})) break;
+          const Vec next{AsFloat(rd(g.base, out)), AsFloat(rd(g.base, out + 4)), AsFloat(rd(g.base, out + 8))};
+          const float far = Distance(next, at), way = AsFloat(rd(g.base, out + 12));
+          if (far > least + 110.0f) break;
+          if (far < least || std::fabs(next.z - at.z) > (still.again ? 30.0f : below ? 9.0f : 14.0f)) continue;
+          const bool driven = !g.Call(kGetNodeProperties, {F(next.x), F(next.y), F(next.z), out, out + 4}) || rd(g.base, out) != 1 || rd(g.base, out + 4) != 8;  // the paths of the hikers
+          if (!driven && others++) continue;
+          node = next, along = way, there = true;
+          if (driven) break;
+        }
+        bool on_road = true;
+        if (!still.again && std::fabs(node.z - at.z) > 9.0f) {
+          on_road = false;  // the street above, and they are down in the canal: a little further on in there
           node = at + (to - at) * std::min(0.5f, 35.0f / std::max(1.0f, Distance2D(at, to)));
           there = g.Call(kGetGroundZ, {F(node.x), F(node.y), F(at.z + 4.0f), out});
           node.z = AsFloat(rd(g.base, out)), there = there && std::fabs(node.z - at.z) < 7.0f;
         }
         if (there) {
-          // With a trailer behind it along the road, the way that leads there rather: it does not turn on the spot.
+          // Along the road, the way that leads there rather: a truck across a track in the woods stands with its nose in the bank.
           float heading = HeadingOf(to - node);
-          if (trailer) heading = std::fabs(std::remainder(AsFloat(rd(g.base, out + 12)) - heading, 360.0f)) < 90.0f ? AsFloat(rd(g.base, out + 12)) : AsFloat(rd(g.base, out + 12)) + 180.0f;
+          if (on_road) heading = std::fabs(std::remainder(along - heading, 360.0f)) < 90.0f ? along : along + 180.0f;
           const float turn = heading / 57.29578f;
           const Vec way{-std::sin(turn), std::cos(turn), 0};
           g.Call(kSetEntityCoords, {bot.vehicle, F(node.x), F(node.y), F(node.z + 0.5f), 1, 0, 0, 1});
@@ -291,6 +319,7 @@ void RoadTo(const Game& g, Bot& bot, const Vec& to, float speed, uint32_t now, c
             g.Call(kSetEntityHeading, {trailer, F(heading)});
             HitchUp(g, bot.vehicle, trailer, 20.0f);
           }
+          still.put = node, still.put_at = std::max(now, 1u);
           REXLOG_WARN("[online] {} HELPED back on the road, {:.0f} m{}", bot.name, Distance(node, at), trailer ? ", with the trailer" : "");
         }
       }
@@ -303,7 +332,7 @@ void RoadTo(const Game& g, Bot& bot, const Vec& to, float speed, uint32_t now, c
     bot.backing_until = now + 1600;
     return;
   }
-  const float away = Distance2D(at, to), arrives = std::min(speed, 5.0f + 0.22f * away);  // and does not end in the wall behind the place
+  const float away = std::max(Distance2D(at, to), !middle && std::fabs(at.z - to.z) > 8.0f ? 150.0f : 0.0f), arrives = std::min(speed, 5.0f + 0.22f * away);  // and does not end in the wall behind the place
   if (bot.doing == Doing::kElsewhere && Distance2D(bot.asked, to) < (middle ? 8.0f : 15.0f + 0.12f * away) && now - bot.tasked_at < (middle ? 5000u : 30000u)) {
     if (away < 4.6f * speed) g.Call(kSetDriveTaskCruiseSpeed, {bot.ped, F(arrives)});
     return;

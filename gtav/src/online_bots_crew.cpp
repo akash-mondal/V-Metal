@@ -596,9 +596,38 @@ void Steer(const Mission& m, uint32_t player, const Vec& to, uint32_t now) {
     std::vector<Vec> way;
     size_t next = 0;
   };
+  // Where it has come along, for one that has run aground: the job gives up what lies on a beach for a while.
+  struct Wake {
+    uint32_t boat = 0, moved_at = 0;
+    Vec was;
+    std::array<Vec, 6> behind;
+    uint32_t many = 0;
+  };
   static std::array<Course, kMaxPlayers> s_courses;
+  static std::array<Wake, kMaxPlayers> s_wakes;
   Course& c = s_courses[player - 1];
+  Wake& k = s_wakes[player - 1];
   const Vec at = g.Coords(bot.vehicle);
+  if (k.boat != bot.vehicle) {
+    k = {bot.vehicle, now, at};
+    if (OverWater(g, at)) k.behind[k.many++] = at;
+  }
+  if (Distance2D(at, k.was) > 12.0f) {
+    k.was = at, k.moved_at = now;
+    if (OverWater(g, at)) k.behind[k.many++ % k.behind.size()] = at;
+  } else if (now - k.moved_at > 60000) {
+    k.moved_at = now;  // somebody has only just told them to go on
+  } else if (now - k.moved_at > 9000 && k.many && Distance2D(at, to) > 40.0f) {
+    constexpr uint32_t kResetVehicleStuckTimer = 0x82D50B60;
+    const Vec back = k.behind[(k.many - std::min(k.many, 3u)) % k.behind.size()];
+    const Vec ahead = c.next < c.way.size() ? c.way[c.next] : to;
+    g.Call(kSetEntityCoords, {bot.vehicle, F(back.x), F(back.y), F(back.z + 0.5f), 1, 0, 0, 1});
+    g.Call(kSetEntityHeading, {bot.vehicle, F(HeadingOf(ahead - back))});
+    for (uint32_t how = 0; how < 4; how++) g.Call(kResetVehicleStuckTimer, {bot.vehicle, how});
+    REXLOG_WARN("[online] {} HELPED: the boat had run aground at {:.0f} {:.0f} and is afloat again, {:.0f} m from there", bot.name, at.x, at.y, Distance2D(at, back));
+    k.moved_at = now, k.was = back, c.planned_at = 0, bot.doing = Doing::kNothing;
+    return;
+  }
   if (c.boat != bot.vehicle || Distance2D(c.to, to) > 15.0f || now - c.planned_at > 45000) {
     c = {bot.vehicle, now, to, ByWater(g, at, to)};
     bot.doing = Doing::kNothing;
@@ -1139,7 +1168,9 @@ void Bring(const Mission& m, uint32_t player, uint32_t v, int team, Wheel& w, ui
   const Drop drop = DropOf(m, team);
   const bool by_the_way = drop.radius > 60;  // on to the next place without a stop
   const Vec here = g.Coords(w.vehicle);
-  const float left = Distance2D(here, drop.at);
+  // On the street above the yard they are not there yet.
+  const float over = by_the_way || Flies(g, w.vehicle) ? 0.0f : std::fabs(here.z - drop.at.z);
+  const float left = std::max(Distance2D(here, drop.at), over > 7.0f ? 2.0f * over : 0.0f);
   m.Slot(player, Mission::kVehiclesHeld, 1), m.Slot(player, 60, v);
   if (const uint32_t cargobob = CargobobOf(m, team)) {
     if (!HookUp(m, player, w, cargobob, now)) return;
@@ -1157,7 +1188,7 @@ void Bring(const Mission& m, uint32_t player, uint32_t v, int team, Wheel& w, ui
     const bool boat = g.Call(kIsThisModelABoat, {bot.vehicle_model}) != 0;
     if (left > 75.0f) w.yard_since = 0;
     else if (!w.yard_since) w.yard_since = std::max(now, 1u);
-    else if (now - w.yard_since > 25000 && Tows(bot.vehicle_model) && (now - w.yard_since > 60000 || Unseen(g, bot.ped)) && IntoYard(g, bot, w.vehicle, drop.at)) return;
+    else if (const uint32_t slow = Tows(bot.vehicle_model) ? 0 : 35000; !boat && now - w.yard_since > 25000 + slow && !OnWayOut(bot) && (now - w.yard_since > 60000 + slow || Unseen(g, bot.ped)) && IntoYard(g, bot, w.vehicle, drop.at)) return;
     if (left < 12.0f && !boat) Creep(g, bot, drop.at, now);
     else Steer(m, player, drop.at, now);
     return;
@@ -1192,7 +1223,9 @@ bool ParksHere(const Mission& m, uint32_t player, Wheel& w, const Vec& here, con
   if (now - bot.gate_at < 5000 || now - w.drives_at > 3000) w.nearest_at = now;  // it opens for them, or they did something else
   w.drives_at = now;
   const bool small = goal.entity || goal.radius < 7.0f, by_hand = goal.kind == kDeliver;
-  if (left > 130.0f || !((by_hand && left < 24.0f) || (small && left < 70.0f && goal.at.z - here.z > 4.5f) || now - w.nearest_at > (small ? 14000u : 30000u))) return false;
+  // With a boat to a place on land: as soon as it touches the beach.
+  const bool ashore = m.g.Call(kIsThisModelABoat, {bot.vehicle_model}) && !OverWater(m.g, goal.at);
+  if (left > (ashore ? 230.0f : 130.0f) || !((by_hand && left < 24.0f) || (small && left < 70.0f && goal.at.z - here.z > 4.5f) || now - w.nearest_at > (ashore ? 5000u : small ? 14000u : 30000u))) return false;
   g_parked = {w.vehicle, here, goal.at};
   REXLOG_INFO("[online] {} parks, the last {:.0f} m on foot", bot.name, left);
   return true;

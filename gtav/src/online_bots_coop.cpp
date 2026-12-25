@@ -283,7 +283,10 @@ void StayWithIt(const Mission& m, uint32_t player, uint32_t vehicle, uint32_t no
   const uint32_t model = g.Call(kGetEntityModel, {vehicle});
   bot.vehicle = vehicle, bot.vehicle_model = model, bot.lent = true;
   if (KeepsDriving(m, player, vehicle, now)) return;
-  if (g_match.side[player] == g_match.side[0] && Distance(g.Coords(vehicle), g_you.at) > 25) GoTo(m, player, g_you.at, now);
+  // As long as the player only stands about, a truck stays where it is: in a narrow yard every turn costs it something.
+  const float away = Distance(g.Coords(vehicle), g_you.at);
+  if (g_match.side[player] == g_match.side[0] && away > (g_you.moving ? 25.0f : 60.0f)) return GoTo(m, player, g_you.at, now);
+  if (bot.goal.x || bot.goal.y) Halt(g, bot, now);
 }
 
 // Beside the player, whatever they do.
@@ -1126,7 +1129,12 @@ void MoreTime(const Mission& m, uint32_t now) {
   const uint32_t own = uint32_t(g_match.side[0]);
   const bool yours = m.Get(kJobLimit + own) && m.Get(kJobClock + 2 * own + 1);
   // In a heist the player's own clock depends on the crew as well: it gets more time too, but only twice.
-  if (Part& part = g_parts[own]; yours && m.Heist() && part.more_time < 2 && !m.TeamDone(int(own)) && !m.Flag(20 + own)) {
+  // With one of them at the wheel of what the team has to bring it is not the player who is slow: up to four times then.
+  bool they_bring = false;
+  for (uint32_t v = 0; v < 30 && m.Heist() && !they_bring; v++)
+    if (const uint32_t car = m.Vehicle(v); car && m.g.Exists(car) && m.VehicleKind(v, int(own)) == kDeliver && AfterIt(m, v, int(own)))
+      if (const uint32_t driver = m.g.Call(kGetPedInVehicleSeat, {car, kNone, 0})) they_bring = PlayerBehind(m.g, driver) > 0;
+  if (Part& part = g_parts[own]; yours && m.Heist() && part.more_time < (they_bring ? 4 : 2) && !m.TeamDone(int(own)) && !m.Flag(20 + own)) {
     constexpr uint32_t kCushion = 180000;
     const uint32_t clock = kJobClock + 2 * own, limit = m.Get(kJobLimit + own);
     if (const int32_t gone = int32_t(now - m.Get(clock)); gone > 0 && uint32_t(gone) + kShort >= limit) {
@@ -1165,6 +1173,57 @@ void MoreTime(const Mission& m, uint32_t now) {
     const uint32_t rule = m.Rule(t), b = m.TeamAt(t);
     if (m.g.Global(b + kFailsLate) >> rule & 1 && !LooksAfter(t)) look(kRuleClock + 2 * uint32_t(t), ClockMs(m.g.Global(b + kRuleLimit + rule)), "for the rule");
     look(kJobClock + 2 * uint32_t(t), m.Get(kJobLimit + uint32_t(t)), "for the job");
+  }
+}
+
+// "Without alerting them": from the moment one of them has noticed something, the job gives the crew three seconds for the
+// last of them. Four people can count to three together, a player and their bots can't: it waits as long as they are at it,
+// but not for ever. The bots put silencers on for it.
+void KeepsQuiet(const Mission& m, uint32_t now) {
+  constexpr uint32_t kPeople = 1592429 + 34757 + 1, kEach = 268, kBits = 179, kUntilRule = 186, kTimer = 10204 + 2186, kLongest = 25000;
+  constexpr uint32_t kGiveComponent = 0x82D57B90, kTakesComponent = 0x82D57ED0, kHasComponent = 0x82D57C80, kSelectedWeapon = 0x82D57A40;
+  struct Alarm {
+    uint32_t since = 0;
+  };
+  static std::array<Alarm, 4> s_alarms{};
+  static uint32_t s_looked = 0;
+  const Game& g = m.g;
+  if (g_match.bots.empty()) return;
+  for (int t = 0; t < std::min(4, m.Teams()); t++) {
+    const uint32_t timer = kTimer + 2 * uint32_t(t);
+    uint32_t& since = s_alarms[size_t(t)].since;
+    if (!m.Get(timer + 1) || m.TeamDone(t)) { since = 0; continue; }
+    if (!since || now < since) {
+      since = std::max(now, 1u);
+      REXLOG_WARN("[online] HELPED: team {} has been noticed at rule {} and gets up to {} s for the rest of them", t, m.Rule(t), kLongest / 1000);
+    }
+    if (now - since < kLongest) m.Set(timer, now);
+  }
+  if (now - s_looked < 2000) return;
+  s_looked = now;
+  const uint32_t people = std::min(60u, m.Get(kLists[size_t(Class::kPerson)].count));
+  for (uint32_t p = 1; p <= g_match.bots.size(); p++) {
+    const int team = g_match.side[p];
+    const uint32_t ped = g_match.bots[p - 1].ped;
+    if (!ped || g.Dead(ped) || m.TeamDone(team) || m.Get(kTimer + 2 * uint32_t(team) + 1)) continue;
+    const auto minds = [&](uint32_t i) {  // is it over when this one notices them, as the job stands now?
+      const uint32_t file = kPeople + kEach * i, bits = g.Global(file + kBits), rule = m.Rule(team);
+      const int32_t of = int32_t(g.Global(file + kUntilRule + uint32_t(team)));
+      if (of < 0 || (bits >> 29 & 1) || !(g.Global(file + kBits + 1) >> 9 & 1)) return false;
+      const bool from = bits >> (5 + 2 * team) & 1, until = bits >> (4 + 2 * team) & 1;
+      if (from ? int32_t(rule) < of : until ? int32_t(rule) > of : int32_t(rule) != of) return false;
+      const uint32_t person = m.Thing(m.Get(kLists[size_t(Class::kPerson)].net + i));
+      return person && !g.Dead(person);
+    };
+    bool quiet = false;
+    for (uint32_t i = 0; i < people && !quiet; i++) quiet = minds(i);
+    if (!quiet) continue;
+    const uint32_t weapon = g.Call(kSelectedWeapon, {ped});
+    for (const uint32_t silencer : {0x837445AAu, 0xA73D4664u, 0xC304849Au, 0x65EA7EBBu, 0xE608B35Eu})
+      if (g.Call(kTakesComponent, {weapon, silencer}) && !g.Call(kHasComponent, {ped, weapon, silencer})) {
+        g.Call(kGiveComponent, {ped, weapon, silencer});
+        REXLOG_INFO("[online] {} puts a silencer on {:X}", g_match.bots[p - 1].name, weapon);
+      }
   }
 }
 
@@ -1423,11 +1482,11 @@ void CoopLetLie(const Game& g, Bot& bot) {
 void SparesCars(const Mission& m, uint32_t now) {
   constexpr uint32_t kSetEntityProofs = 0x82C9C1A8, kIsEntityUpright = 0x82C9BA68, kResetVehicleStuckTimer = 0x82D50B60;
   static std::array<uint32_t, 32> s_spared{}, s_fell_at{};
-  static std::array<bool, 32> s_held{};
+  static std::array<bool, 32> s_held{}, s_rubs{};
   const Game& g = m.g;
   for (uint32_t v = 0; v < s_spared.size(); v++) {
     const uint32_t handle = m.Vehicle(v);
-    if (!handle || !g.Exists(handle)) { s_spared[v] = 0, s_held[v] = false; continue; }
+    if (!handle || !g.Exists(handle)) { s_spared[v] = 0, s_held[v] = s_rubs[v] = false; continue; }
     const uint32_t driver = g.Call(kGetPedInVehicleSeat, {handle, uint32_t(-1)});
     const bool empty = !driver && !g.Call(kGetPedInVehicleSeat, {handle, 0});
     // One of the crew who waits at the wheel for the others can't get out of the way (the boat under the bridge).
@@ -1450,14 +1509,23 @@ void SparesCars(const Mission& m, uint32_t now) {
       else REXLOG_WARN("[online] {} HELPED: vehicle {} had tipped over under them and is set up again", g_match.bots[size_t(PlayerBehind(g, driver)) - 1].name, v);
       s_fell_at[v] = 0;
     }
+    // The job sets fire to what has stood wedged in for some seconds, which is there for a player who gives up. The crew frees
+    // it, see RoadTo, and what stands empty waits for its turn.
+    static std::array<uint32_t, 32> s_freed_at{};
+    if (now - s_freed_at[v] > 1500 && ((driver && PlayerBehind(g, driver) > 0) || (empty && wanted))) {
+      s_freed_at[v] = now;
+      for (uint32_t how = 0; how < 4; how++) g.Call(kResetVehicleStuckTimer, {handle, how});
+    }
     // Nor blown up under those who sit in it and wait, or who fly what the job is lost with: nobody dodges a missile there.
     // The same for one of the job's own people at the controls whom it is lost with: the game lets him run into a mast.
     const bool pilots = driver && PlayerBehind(g, driver) < 0 && Flies(g, handle) && MustLive(m, driver, 0);
     wanted |= pilots;
     const bool held = (wanted && waits) || pilots || (driver && PlayerBehind(g, driver) > 0 && Flies(g, handle) && MustLast(m, handle));
-    if (wanted == (s_spared[v] == handle) && held == s_held[v]) continue;
-    g.Call(kSetEntityProofs, {handle, wanted, held, held, wanted, 0, 0, 0, 0});  // nor pushed to pieces, by a trailer's truck or the next car of their own
-    s_spared[v] = wanted ? handle : 0, s_held[v] = held;
+    // Wedged in between a wall and a pile of logs it rubs itself to pieces under a bot in seconds: a player would see that.
+    const bool rubs = driver && PlayerBehind(g, driver) > 0 && !Flies(g, handle) && MustLast(m, handle);
+    if (wanted == (s_spared[v] == handle) && held == s_held[v] && rubs == s_rubs[v]) continue;
+    g.Call(kSetEntityProofs, {handle, wanted, held, held, wanted || rubs, 0, 0, 0, 0});  // nor pushed to pieces, by a trailer's truck or the next car of their own
+    s_spared[v] = wanted ? handle : 0, s_held[v] = held, s_rubs[v] = rubs;
   }
 }
 
@@ -1468,7 +1536,7 @@ void LastsOnTheRoad(const Mission& m) {
   struct Car {
     uint32_t handle = 0;
     int health = 0;
-    bool ours = false;
+    bool ours = false, had = false;
   };
   static std::array<Car, 32> cars{};
   const Game& g = m.g;
@@ -1481,7 +1549,10 @@ void LastsOnTheRoad(const Mission& m) {
     int health = int(g.Call(kGetEntityHealth, {handle}));
     if (c.handle != handle) c = {handle, health, false};
     if (ours != c.ours) g.Call(kTyresCanBurst, {handle, !ours}), c.ours = ours;
-    if (ours && health > 0) {
+    // Nor does it burn out behind them when they get out of it.
+    if (ours) c.had = true;
+    else if (driver) c.had = false;
+    if ((ours || (c.had && MustLast(m, handle))) && health > 0) {
       if (health < c.health) health = std::max(health, c.health - std::max(1, (c.health - health) * 2 / 5)), g.Call(kSetEntityHealth, {handle, uint32_t(health)});
       const float least = 350.0f + std::min(650.0f, 0.65f * float(health));
       if (AsFloat(g.Call(kGetEngine, {handle})) < least) g.Call(kSetEngine, {handle, F(least)});
@@ -1649,6 +1720,7 @@ void CoopTick(const Mission& m, uint32_t now) {
   WatchScenes(m, now);
   AfterFilms(m);
   MoreTime(m, now);
+  KeepsQuiet(m, now);
   OtherTeams(m, now);
 }
 

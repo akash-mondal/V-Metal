@@ -1515,10 +1515,14 @@ std::vector<Vec> ByWater(const Game& g, const Vec& from, const Vec& to) {
   const int nx = std::min(kMost, int(wide / cell) + 1), ny = std::min(kMost, int(deep / cell) + 1);
   const auto At = [&](int i) { return Vec{west + (float(i % nx) + 0.5f) * cell, south + (float(i / nx) + 0.5f) * cell, 0}; };
   const auto CellOf = [&](const Vec& v) { return std::clamp(int((v.y - south) / cell), 0, ny - 1) * nx + std::clamp(int((v.x - west) / cell), 0, nx - 1); };
+  const float level = g.Call(kGetWaterHeight, {F(from.x), F(from.y), F(std::max(from.z, 0.0f) + 20.0f), g.Scratch()}) ? AsFloat(rd(g.base, g.Scratch())) : 0.0f;
+  const bool lake = level > 4.0f;
   std::vector<uint8_t> land(size_t(nx * ny));
   for (int i = 0; i < nx * ny; ++i) {
     const Vec at = At(i);
-    land[size_t(i)] = AsFloat(g.Call(kGetApproxHeightForPoint, {F(at.x), F(at.y)})) > 1.0f;
+    const float high = AsFloat(g.Call(kGetApproxHeightForPoint, {F(at.x), F(at.y)}));
+    // A lake up in the country stands in that map with its own surface, and dry land may lie lower than it.
+    land[size_t(i)] = lake ? high > level + 3.0f || !g.Call(kGetWaterHeight, {F(at.x), F(at.y), F(level + 20.0f), g.Scratch()}) : high > 1.0f;
   }
   // A line that touches no land but beside its two ends, which may well be a pier and a beach.
   const auto Clear = [&](const Vec& a, const Vec& b) {

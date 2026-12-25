@@ -598,7 +598,9 @@ void GoTo(const Mission& m, uint32_t player, const Vec& to, uint32_t now) {
   }
   const bool drives = sits && !plane && !heli && !bicycle && !narrow && !g.Call(kIsThisModelABoat, {bot.vehicle_model});
   if (drives && !m.Coop() && Real() && BySight(g, bot, to, 24.0f, now)) return;
-  if ((m.Coop() || Real()) && drives && Distance2D(at, to) > 110.0f) {
+  // Near it, but on the street above: the way down goes round by the road, away from it at first.
+  const bool other_level = m.Coop() && std::fabs(at.z - to.z) > 8.0f && Distance2D(at, to) > 12.0f;
+  if ((m.Coop() || Real()) && drives && (Distance2D(at, to) > 110.0f || other_level)) {
     RoadTo(g, bot, to, 27.0f + (m.Coop() ? 6.0f : 8.0f) * bot.skill + (int32_t(bot.hurries_until - now) > 0 ? 11.0f : 0.0f), now);
     return;
   }
