@@ -300,11 +300,13 @@ PPCFunc *g_has_textures = nullptr, *g_has_clip_set = nullptr, *g_has_cut_file = 
         *g_has_screen = nullptr, *g_request_sounds = nullptr;
 
 // The movies of the screens, by the number a script has for them: one that is not in the files has no
-// place in their store.
+// place in their store. A number that is no movie (0 before the script asks for one) is not missing,
+// it is only not loaded yet: the phone waits for its screen that way before it shows who is calling.
 bool ScreenExists(uint8_t* base, uint32_t movie) {
-  constexpr uint32_t kOfScripts = 0x83B53200, kMovies = 0x839F7F10, kPlace = 128;
-  if (movie < 1 || movie > 10) return movie != 0;
-  return rd(base, rd(base, kMovies) + 432 * rd(base, kOfScripts + 64 * (movie - 1)) + kPlace) != uint32_t(-1);
+  constexpr uint32_t kOfScripts = 0x83B53200, kMovies = 0x839F7F10, kPlace = 128, kMost = 50;
+  if (movie < 1 || movie > 10) return true;
+  const uint32_t place = rd(base, kOfScripts + 64 * (movie - 1));
+  return place >= kMost || rd(base, rd(base, kMovies) + 432 * place + kPlace) != uint32_t(-1);
 }
 
 void HasScreen(PPCContext& ctx, uint8_t* base) {
