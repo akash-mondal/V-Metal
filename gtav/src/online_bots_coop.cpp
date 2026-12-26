@@ -1492,6 +1492,11 @@ void CoopLetLie(const Game& g, Bot& bot) {
   bot.ped = 0;
 }
 
+static bool g_spares_again = false;
+void SparesAgain() { g_spares_again = true; }
+
+static std::array<uint32_t, 32> g_tipped_at{};  // when a vehicle of the job has been set up again last
+
 // What the crew has come to take is not shot to pieces before anybody sits in it: their own bullets and those of the
 // guards round it would all end in it, and the job with that.
 // Nor may it lie there on its side: the job sets fire to what lies like that for twenty seconds, and a parked bike does as
@@ -1501,10 +1506,11 @@ void SparesCars(const Mission& m, uint32_t now) {
   static std::array<uint32_t, 32> s_spared{}, s_fell_at{};
   static std::array<bool, 32> s_held{}, s_rubs{};
   const Game& g = m.g;
+  const bool again = std::exchange(g_spares_again, false);
   for (uint32_t v = 0; v < s_spared.size(); v++) {
     const uint32_t handle = m.Vehicle(v);
     if (!handle || !g.Exists(handle)) { s_spared[v] = 0, s_held[v] = s_rubs[v] = false; continue; }
-    const uint32_t driver = g.Call(kGetPedInVehicleSeat, {handle, uint32_t(-1)});
+    const uint32_t wheel = g.Call(kGetPedInVehicleSeat, {handle, uint32_t(-1)}), driver = wheel && g.Dead(wheel) ? 0 : wheel;
     // Somebody of the crew beside the empty wheel, at a gun mostly, does not get it out of there either.
     const uint32_t beside = driver ? 0 : g.Call(kGetPedInVehicleSeat, {handle, 0});
     bool cares = false;  // somebody they are to bring still sits in it, or stands right beside, and the crew is out of it
@@ -1516,6 +1522,10 @@ void SparesCars(const Mission& m, uint32_t now) {
     bool wanted = false;
     for (int team = 0; (empty || waits) && team < 4; team++) wanted |= AfterIt(m, v, team);
     wanted |= cares || (empty && MustLast(m, handle));  // nor before its turn comes: the tanker in the middle of the fight for the farm
+    // Somebody has to destroy it now: then it is like any other.
+    bool target = false;
+    for (int team = 0; team < m.Teams(); team++) target |= !m.TeamDone(team) && m.VehicleKind(v, team) == kDestroy;
+    if (target) wanted = false;
     // With a bot at the wheel it lies there just as well, a bus with the whole crew in it: from inside nobody gets it up.
     const bool lies = !g.Call(kIsEntityUpright, {handle, F(50.0f)}) && ((wanted && empty) || (driver && PlayerBehind(g, driver) > 0 && !Flies(g, handle) && AsFloat(g.Call(kGetEntitySpeed, {handle})) < 1.5f));
     if (!lies) s_fell_at[v] = 0;
@@ -1529,12 +1539,15 @@ void SparesCars(const Mission& m, uint32_t now) {
       for (uint32_t how = 0; how < 4; how++) g.Call(kResetVehicleStuckTimer, {handle, how});
       if (empty) REXLOG_INFO("[online] vehicle {} had tipped over and is set up again", v);
       else REXLOG_WARN("[online] {} HELPED: vehicle {} had tipped over under them and is set up again", g_match.bots[size_t(PlayerBehind(g, driver)) - 1].name, v);
-      s_fell_at[v] = 0;
+      s_fell_at[v] = 0, g_tipped_at[v] = std::max(now, 1u);
     }
     // The job sets fire to what has stood wedged in for some seconds, which is there for a player who gives up. The crew frees
-    // it, see RoadTo, and what stands empty waits for its turn.
+    // it, see RoadTo, and what stands empty waits for its turn. Nor is what they are still after lost with those who drive it
+    // now: the prison bus gets stuck where it is brought to.
+    bool after = false;
+    for (int team = 0; driver && PlayerBehind(g, driver) < 0 && !target && team < 4; team++) after |= AfterIt(m, v, team);
     static std::array<uint32_t, 32> s_freed_at{};
-    if (now - s_freed_at[v] > 1500 && ((driver && PlayerBehind(g, driver) > 0) || (empty && wanted))) {
+    if (now - s_freed_at[v] > 1500 && ((driver && PlayerBehind(g, driver) > 0) || (empty && wanted) || after)) {
       s_freed_at[v] = now;
       for (uint32_t how = 0; how < 4; how++) g.Call(kResetVehicleStuckTimer, {handle, how});
     }
@@ -1542,12 +1555,140 @@ void SparesCars(const Mission& m, uint32_t now) {
     // The same for one of the job's own people at the controls whom it is lost with: the game lets him run into a mast.
     const bool pilots = driver && PlayerBehind(g, driver) < 0 && Flies(g, handle) && MustLive(m, driver, 0);
     wanted |= pilots;
-    const bool held = (wanted && waits) || cares || pilots || (driver && PlayerBehind(g, driver) > 0 && Flies(g, handle) && MustLast(m, handle));
+    // Without anybody at the wheel it takes every rocket that is meant for those around it. And a bot drives straight on
+    // before a helicopter that fires rockets, where a player would swerve: what the job is lost with is not lost in two hits.
+    const bool rolls = Cushioned(handle), held = rolls || (wanted && (waits || empty)) || (cares && !target) || pilots || (driver && !target && PlayerBehind(g, driver) > 0 && MustLast(m, handle));
     // Wedged in between a wall and a pile of logs it rubs itself to pieces under a bot in seconds: a player would see that.
-    const bool rubs = driver && PlayerBehind(g, driver) > 0 && !Flies(g, handle) && MustLast(m, handle);
-    if (wanted == (s_spared[v] == handle) && held == s_held[v] && rubs == s_rubs[v]) continue;
+    const bool rubs = rolls || (driver && PlayerBehind(g, driver) > 0 && !Flies(g, handle) && MustLast(m, handle));
+    if (!again && wanted == (s_spared[v] == handle) && held == s_held[v] && rubs == s_rubs[v]) continue;
     g.Call(kSetEntityProofs, {handle, wanted, held, held, wanted || rubs, 0, 0, 0, 0});  // nor pushed to pieces, by a trailer's truck or the next car of their own
     s_spared[v] = wanted ? handle : 0, s_held[v] = held, s_rubs[v] = rubs;
+  }
+}
+
+// The game's own drivers now and then miss a bend. What the job is about does not lie down there then, on the slope or in the
+// lake, until it is lost: with a bot at the wheel it is set back to where it left the road, before everybody's eyes, too.
+void CatchesFalls(const Mission& m, uint32_t now) {
+  constexpr uint32_t kGetSubmergedLevel = 0x82C9B8F8, kSetVehicleUndriveable = 0x82D4FD80;
+  struct Way {
+    uint32_t handle = 0, at = 0, asked = 0, fell = 0, stands = 0, top_at = 0;
+    Vec road;
+    float along = 0, top = 0;  // top: how high they were a moment ago
+    Vec put;
+    uint32_t put_at = 0, times = 0;  // where they have been set back last, and how often there
+    std::array<Vec, 3> firm;         // where it stood on its wheels, now and a little earlier
+    std::array<float, 3> facing{};
+    uint32_t firm_at = 0, seen_at = 0, over_at = 0;
+    float seen_z = 0;
+  };
+  // Over the edge of a ship or a quay with a bot at the wheel: the job is lost the moment it goes under, so it is caught in
+  // the air. Back to where it stood a moment ago; over it once more, and it goes to the nearest road.
+  const auto Overboard = [](const Game& g, Way& w, Bot& bot, uint32_t v, uint32_t handle, uint32_t now) {
+    constexpr uint32_t kIsVehicleOnAllWheels = 0x82D50260, kSetEntityVelocity = 0x82C9C2A0;
+    const Vec at = g.Coords(handle);
+    const uint32_t since = now - w.seen_at;
+    if (w.seen_at && !since) return false;
+    const float falls = w.seen_at && since < 1000 ? (w.seen_z - at.z) * 1000.0f / float(since) : 0.0f;
+    w.seen_z = at.z, w.seen_at = std::max(now, 1u);
+    if (falls < 5.0f) {
+      if (falls < 2.0f && now - w.firm_at > 1200 && g.Call(kIsVehicleOnAllWheels, {handle})) {
+        w.firm = {at, w.firm[0], w.firm[1]}, w.facing = {AsFloat(g.Call(kGetEntityHeading, {handle})), w.facing[0], w.facing[1]};
+        w.firm_at = std::max(now, 1u);
+      }
+      return false;
+    }
+    if (Flies(g, handle) || g.Call(kIsThisModelABoat, {g.Call(kGetEntityModel, {handle})}) || TrailerOf(g, handle)) return false;
+    const uint32_t out = g.Scratch();
+    if (!g.Call(kGetWaterHeight, {F(at.x), F(at.y), F(at.z + 20.0f), out})) return false;
+    const float surface = AsFloat(rd(g.base, out));
+    if (at.z - surface > 40.0f || at.z < surface - 3.0f || (g.Call(kGetGroundZ, {F(at.x), F(at.y), F(at.z), out}) && AsFloat(rd(g.base, out)) > surface - 1.0f)) return false;  // onto dry ground
+    Vec back = w.firm[2];
+    float turn = w.facing[2];
+    const bool again = w.over_at && now - w.over_at < 120000;
+    if (again || Distance2D(back, {}) < 1.0f || Distance2D(back, at) > 150.0f) {
+      if (!g.Call(kGetClosestVehicleNodeWithHeading, {F(at.x), F(at.y), F(at.z), out, out + 12, 1, F(3.0f), 0})) return false;
+      back = {AsFloat(rd(g.base, out)), AsFloat(rd(g.base, out + 4)), AsFloat(rd(g.base, out + 8))}, turn = AsFloat(rd(g.base, out + 12));
+      if (Distance2D(back, at) > 250.0f) return false;
+    }
+    w.over_at = std::max(now, 1u), w.seen_at = 0, w.fell = w.stands = 0;
+    g.Call(kSetEntityCoords, {handle, F(back.x), F(back.y), F(back.z + 0.3f), 1, 0, 0, 1});
+    g.Call(kSetEntityHeading, {handle, F(turn)});
+    g.Call(kSetEntityVelocity, {handle, 0, 0, 0});
+    g.Call(kSetVehicleOnGroundProperly, {handle});
+    g.Call(kSetVehicleEngineOn, {handle, 1, 1});
+    bot.doing = Doing::kNothing, bot.detour = 0, bot.looked_at = now, bot.was_at = back, bot.backing_until = 0;
+    REXLOG_WARN("[online] {} HELPED: vehicle {} goes over the edge above the water at {:.0f} {:.0f} and is set {}, {:.0f} m", bot.name, v, at.x, at.y, again ? "on the nearest road" : "back", Distance(back, at));
+    return true;
+  };
+  static std::array<Way, 32 + kMaxPlayers> ways{};  // the job's, and what each of the crew came in
+  const Game& g = m.g;
+  const uint32_t you_ride = g.Call(kGetVehiclePedIsIn, {PedOf(g, 0), 0});
+  for (uint32_t v = 0; v < ways.size(); v++) {
+    uint32_t handle = v < 32 ? m.Vehicle(v) : 0;
+    if (v >= 32 && v - 32 < g_match.bots.size())
+      if (const uint32_t ped = g_match.bots[v - 32].ped; ped && !g.Dead(ped)) handle = g.Call(kGetVehiclePedIsIn, {ped, 0});
+    if (v >= 32 && handle && (JobVehicle(m, handle) != kNone || g.Call(kGetPedInVehicleSeat, {handle, kNone, 0}) != g_match.bots[v - 32].ped)) handle = 0;
+    Way& w = ways[v];
+    if (!handle || !g.Exists(handle) || g.Dead(handle)) { w = {}; continue; }
+    if (w.handle != handle) w = {handle};
+    const uint32_t driver = g.Call(kGetPedInVehicleSeat, {handle, kNone, 0});
+    const int who = driver ? PlayerBehind(g, driver) : 0;
+    if (who > 0 && Overboard(g, w, g_match.bots[size_t(who) - 1], v, handle, now)) continue;
+    if (now - w.asked < 300) continue;
+    w.asked = now;
+    if (Flies(g, handle) || g.Call(kIsThisModelABoat, {g.Call(kGetEntityModel, {handle})})) continue;
+    const Vec at = g.Coords(handle);
+    const uint32_t out = g.Scratch();
+    if (g.Call(kGetClosestVehicleNodeWithHeading, {F(at.x), F(at.y), F(at.z), out, out + 12, 1, F(3.0f), 0})) {
+      const Vec node{AsFloat(rd(g.base, out)), AsFloat(rd(g.base, out + 4)), AsFloat(rd(g.base, out + 8))};
+      if (Distance2D(node, at) < 9.0f && std::fabs(node.z - at.z) < 3.0f) {
+        const float along = AsFloat(rd(g.base, out + 12)), heading = AsFloat(g.Call(kGetEntityHeading, {handle}));
+        w.road = node, w.along = std::fabs(std::remainder(along - heading, 360.0f)) < 90.0f ? along : along + 180.0f;
+        w.at = std::max(now, 1u), w.fell = w.stands = 0, w.top = at.z, w.top_at = now;
+        continue;
+      }
+    }
+    if (at.z > w.top || now - w.top_at > 20000) w.top = at.z, w.top_at = now;
+    // The player, or somebody else at the wheel: theirs to get out of it. Whoever has brought it here did so by road, though.
+    if (driver && who <= 0) { w.fell = w.stands = 0; continue; }
+    if (!w.at || Distance2D(w.road, at) > 250.0f) continue;
+    const float down = w.road.z - at.z;
+    // Faster than any road leads down, or rolled over on the way, or down there for long and not where they want to go.
+    const bool rolled = v < g_tipped_at.size() && g_tipped_at[v] && int32_t(g_tipped_at[v] - w.at) > 0;
+    const bool lost = who > 0 && now - w.at > 45000 && Distance2D(g_match.bots[size_t(who) - 1].asked, at) > 60.0f;
+    if (!w.fell && down > 5.0f && (w.top - at.z > 7.0f || rolled || lost)) w.fell = std::max(now, 1u);
+    const bool sinks = AsFloat(g.Call(kGetSubmergedLevel, {handle})) > 0.5f;
+    if (!w.fell && !sinks) continue;
+    bool target = false;  // somebody has to destroy it: let it lie
+    for (int team = 0; v < 32 && team < m.Teams(); team++) target |= !m.TeamDone(team) && m.VehicleKind(v, team) == kDestroy;
+    const bool again = w.times && now - w.put_at < 180000 && Distance(w.put, w.road) < 15.0f;
+    if (target || (again && w.times >= 3)) continue;
+    if (AsFloat(g.Call(kGetEntitySpeed, {handle})) > 2.0f) w.stands = 0;
+    else if (!w.stands) w.stands = std::max(now, 1u);
+    if (!sinks && (!w.stands || now - w.stands < 2500)) continue;
+    // Their own one, and the player looks at it from outside: they get out of it by themselves, then.
+    if (v >= 32 && handle != you_ride && g.OnScreen(at, 4.0f) && Distance(at, g_match.viewer) < 200.0f) continue;
+    w.times = again ? w.times + 1 : 1, w.put = w.road, w.put_at = now;
+    const uint32_t trailer = TrailerOf(g, handle);
+    const float turn = w.along / 57.29578f;
+    g.Call(kSetEntityCoords, {handle, F(w.road.x), F(w.road.y), F(w.road.z + 0.5f), 1, 0, 0, 1});
+    g.Call(kSetEntityHeading, {handle, F(w.along)});
+    if (trailer) {
+      g.Call(kSetEntityCoords, {trailer, F(w.road.x + std::sin(turn) * kHitched), F(w.road.y - std::cos(turn) * kHitched), F(w.road.z + 0.8f), 1, 0, 0, 1});
+      g.Call(kSetEntityHeading, {trailer, F(w.along)});
+      HitchUp(g, handle, trailer, 20.0f);
+    }
+    g.Call(kSetVehicleOnGroundProperly, {handle});
+    g.Call(kSetVehicleForwardSpeed, {handle, F(0)});
+    g.Call(kSetVehicleUndriveable, {handle, 0});
+    g.Call(kSetVehicleEngineOn, {handle, 1, 1});
+    if (who > 0) {
+      Bot& bot = g_match.bots[size_t(who) - 1];
+      bot.doing = Doing::kNothing, bot.detour = 0, bot.looked_at = now, bot.was_at = w.road, bot.backing_until = 0;
+    }
+    REXLOG_WARN("[online] {} HELPED: vehicle {} {}, {:.0f} m down, and is set back on the road, {:.0f} m", who > 0 ? g_match.bots[size_t(who) - 1].name : "The crew", v,
+                sinks ? "went into the water" : "fell off the road", down, Distance(w.road, at));
+    w.fell = w.stands = 0, w.at = std::max(now, 1u);
   }
 }
 
@@ -1568,13 +1709,17 @@ void LastsOnTheRoad(const Mission& m) {
     if (!handle || !g.Exists(handle) || g.Dead(handle) || (Flies(g, handle) && !MustLast(m, handle))) { c = {}; continue; }  // what the job is lost with, in the air as well
     const uint32_t driver = g.Call(kGetPedInVehicleSeat, {handle, kNone, 0});
     const bool ours = driver && PlayerBehind(g, driver) > 0;
+    // Their truck, which the crew is about to take: a player shoots at whoever drives it, not at the tank.
+    bool hunted = false;
+    if (driver && PlayerBehind(g, driver) < 0 && MustLast(m, handle))
+      for (int team = 0; team < 4; team++) hunted |= AfterIt(m, v, team);
     int health = int(g.Call(kGetEntityHealth, {handle}));
     if (c.handle != handle) c = {handle, health, false};
     if (ours != c.ours) g.Call(kTyresCanBurst, {handle, !ours}), c.ours = ours;
     // Nor does it burn out behind them when they get out of it.
     if (ours) c.had = true;
     else if (driver) c.had = false;
-    if ((ours || (c.had && MustLast(m, handle))) && health > 0) {
+    if ((ours || hunted || (c.had && MustLast(m, handle))) && health > 0) {
       if (health < c.health) health = std::max(health, c.health - std::max(1, (c.health - health) * 2 / 5)), g.Call(kSetEntityHealth, {handle, uint32_t(health)});
       const float least = 350.0f + std::min(650.0f, 0.65f * float(health));
       if (AsFloat(g.Call(kGetEngine, {handle})) < least) g.Call(kSetEngine, {handle, F(least)});
@@ -1703,6 +1848,20 @@ void WatchPeople(const Mission& m, uint32_t now) {
   }
 }
 
+// A bot at the wheel hits a wall now and then: nobody beside it goes through the windscreen, and least of all the player,
+// who could do nothing about it. In a car of their own it is as always.
+void PutBeltsOn(const Game& g) {
+  constexpr uint32_t kThroughTheWindscreen = 32;
+  static std::array<uint32_t, kMaxPlayers> belted{};
+  for (uint32_t p = 0; p <= g_match.bots.size(); p++) {
+    const uint32_t ped = PedOf(g, p), in = ped ? g.Call(kGetVehiclePedIsIn, {ped, 0}) : 0;
+    const bool on = in && PlayerBehind(g, g.Call(kGetPedInVehicleSeat, {in, kNone, 0})) > 0;
+    if (on == (belted[p] == ped && ped)) continue;
+    if (ped) g.Call(kSetPedConfigFlag, {ped, kThroughTheWindscreen, !on});
+    belted[p] = on ? ped : 0;
+  }
+}
+
 void CoopTick(const Mission& m, uint32_t now) {
   const Game& g = m.g;
   BreaksFalls(g, now);
@@ -1710,7 +1869,7 @@ void CoopTick(const Mission& m, uint32_t now) {
   if (Testing() && (g_match.frame & 7) == 3) WatchCars(m), WatchPeople(m, now);
   if ((g_match.frame & 1) == 0) LastsOnTheRoad(m);
   LastsUnderFire(m, now);  // before the next shot
-  if ((g_match.frame & 7) == 5) SparesCars(m, now), HookWaits(m, now), KeepTogether(m, now);
+  if ((g_match.frame & 7) == 5) SparesCars(m, now), CatchesFalls(m, now), HookWaits(m, now), KeepTogether(m, now), PutBeltsOn(g);
   LookAtLeader(g);
   if (g_you.moving) g_you.moved_at = now;
   // In a boat, or swimming, and hands off: the water carries them along, they stay all the same.
@@ -1875,6 +2034,7 @@ void ActCoop(const Mission& m, uint32_t player, uint32_t now) {
   if (StopsAlarm(m, player, now)) return;
   if (SeesToGuards(m, player, now)) return;
   if (BreaksOwnCar(m, player, now)) return;
+  if (AwaitsThem(g, player, now)) return;
   if (FliesWing(m, player, now)) return NoticeDone(m, player, g_you.at, now);
   if (Drives(m, player, now)) return NoticeDone(m, player, g_you.at, now);
   if (HoldCrowd(m, player, now)) return;  // whatever else goes on

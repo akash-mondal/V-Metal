@@ -1206,6 +1206,10 @@ uint32_t GunTarget(const Mission& m, uint32_t player, uint32_t vehicle, uint32_t
   if (const int team = g_match.side[player]; AlarmRuns(m, team))  // those who have noticed the crew before all others, whether they fight or run
     for (uint32_t p = 0; p < std::min(60u, m.Get(kLists[1].count)); p++)
       if (HasNoticed(m, team, p)) add(m.Thing(m.Get(kLists[1].net + p)), -60.0f);
+  // Whoever drives off with what the crew is after, quiet or not: they are here to stop him.
+  for (uint32_t v = 0; v < 30; v++)
+    if (const uint32_t car = m.Vehicle(v); car && g.Exists(car) && !Flies(g, car) && (AfterIt(m, v, g_match.side[player]) || AfterIt(m, v, g_match.side[0])))
+      if (const uint32_t driver = g.Call(kGetPedInVehicleSeat, {car, kNone}); driver && IsHostile(g, driver)) add(driver, 10.0f);
   if (fight || aloft)
     for (const int t : {g_match.side[player], g_match.side[0]})
       for (const Thing& th : g_things[size_t(std::clamp(t, 0, 3))])

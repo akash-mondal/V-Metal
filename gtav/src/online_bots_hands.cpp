@@ -118,6 +118,8 @@ uint32_t WorkBits(const Game& g, uint32_t o) { return g.Global(FileOf(o) + 41); 
 uint32_t WorkModel(const Game& g, uint32_t o) { return g.Global(FileOf(o) + 15); }
 
 // Which kind, in the order the script looks at the bits (mission.c 191180-191215).
+constexpr float kLockInSight = 30.0f;
+
 Kind KindOf(const Mission& m, uint32_t o) {
   const uint32_t bits = WorkBits(m.g, o);
   const auto has = [&](int bit) { return (bits >> bit & 1) != 0; };
@@ -1070,7 +1072,13 @@ struct Worker {
       }
     }
     const bool sees = g.Call(kHasEntityClearLosToEntity, {bot.ped, lock, 17}) != 0;
-    const float reach = std::max(1.5f, 9.0f - 2.0f * float(h.tries));
+    // It is no bigger than a hand, and the computer's own people aim beside it: right before it the third try counts.
+    if (h.step == 2 && h.asked && h.tries >= 2 && off < 6.0f && sees) {
+      Bits(Mission::kMoreBits, 1u << 17, true);
+      REXLOG_WARN("[online] {} HELPED: their shot at the lock from {:.1f} m counts, on try {}", bot.name, off, h.tries + 1);
+      return true;
+    }
+    const float reach = std::max(1.5f, kLockInSight - 8.0f * float(h.tries));
     switch (h.step) {
       case 0:
         if (off > reach || !sees) {
@@ -1188,11 +1196,18 @@ struct Worker {
 
 bool PlayersReader(const Mission& m, uint32_t player, uint32_t object_index) { return KindOf(m, object_index) == Kind::kCards && PlayerAtReader(m, player, object_index); }
 
+// A lock is shot from wherever it is in sight: nobody climbs up to it for that.
+bool LockInSight(const Mission& m, uint32_t player, uint32_t object_index) {
+  if (KindOf(m, object_index) != Kind::kLock) return false;
+  const uint32_t lock = m.Thing(m.Get(14092)), ped = g_match.bots[player - 1].ped;
+  return lock && m.g.Exists(lock) && !m.g.Call(kGetVehiclePedIsIn, {ped, 0}) && Distance(m.g.Coords(ped), m.g.Coords(lock)) < kLockInSight && m.g.Call(kHasEntityClearLosToEntity, {ped, lock, 17});
+}
+
 float HandsReach(const Mission& m, uint32_t object_index) {
   // Who has begun may move about: away from what blows up, to where a lock can be seen.
   const bool begun = std::any_of(g_hands.begin(), g_hands.end(), [&](const Hands& h) { return h.kind != Kind::kNone && h.index == object_index && h.step > 0; });
   switch (KindOf(m, object_index)) {
-    case Kind::kLock: return begun ? 15.0f : 9.0f;
+    case Kind::kLock: return begun ? kLockInSight : 9.0f;
     case Kind::kBlast: return begun ? 25.0f : 6.0f;
     default: return begun ? 4.0f : 2.5f;
   }

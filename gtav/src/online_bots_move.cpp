@@ -57,12 +57,24 @@ bool Advances(Bot& bot, const Vec& to, float away, uint32_t now, uint32_t patien
 
 // Whether nothing of the map and no object (or whatever else is asked for) stands in the straight way.
 bool LineFree(const Game& g, const Vec& from, const Vec& to, uint32_t ignore, uint32_t passes, uint32_t what) {
-  const uint32_t test = g.Call(0x82D14B88 /* START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE */,
-                               {F(from.x), F(from.y), F(from.z), F(to.x), F(to.y), F(to.z), what, ignore, passes});
+  return !Probe(g, from, to, ignore, passes, what).hit;
+}
+
+// What stands first in the straight way. The load of a truck is a thing of its own and does not count for the truck.
+Struck Probe(const Game& g, Vec from, const Vec& to, uint32_t ignore, uint32_t passes, uint32_t what) {
   const uint32_t answer = g.Scratch();
-  wr(g.base, answer, 0);
-  g.Call(0x82D14D50 /* GET_SHAPE_TEST_RESULT */, {test, answer, answer + 16, answer + 32, answer + 48});
-  return !rd(g.base, answer);
+  for (int parts = 0;; parts++) {
+    const uint32_t test = g.Call(0x82D14B88 /* START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE */,
+                                 {F(from.x), F(from.y), F(from.z), F(to.x), F(to.y), F(to.z), what, ignore, passes});
+    wr(g.base, answer, 0), wr(g.base, answer + 48, 0);
+    g.Call(0x82D14D50 /* GET_SHAPE_TEST_RESULT */, {test, answer, answer + 16, answer + 32, answer + 48});
+    if (!rd(g.base, answer)) return {};
+    const Struck hit{true, rd(g.base, answer + 48), {AsFloat(rd(g.base, answer + 16)), AsFloat(rd(g.base, answer + 20)), AsFloat(rd(g.base, answer + 24))}};
+    if (!ignore || !(what & 16) || !hit.thing || parts == 4 || !g.Exists(hit.thing) || !g.Call(kIsEntityAttachedToEntity, {hit.thing, ignore})) return hit;
+    const float left = Distance(hit.at, to);
+    if (left < 0.4f) return {};
+    from = hit.at + (to - hit.at) * (0.3f / left);  // on behind that side of it
+  }
 }
 
 namespace {
@@ -75,12 +87,7 @@ bool OpensAhead(const Game& g, Bot& bot, const Vec& at, bool hurries) {
   const Vec front{-std::sin(turn), std::cos(turn), 0}, side{front.y, -front.x, 0};
   for (int i = 0; i < 9; i++) {
     const Vec from = at + side * (0.8f * float(i % 3 - 1)) + Vec{0, 0, 0.1f + 0.45f * float(i / 3)}, to = from + front * 5.5f;
-    const uint32_t test = g.Call(0x82D14B88 /* START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE */, {F(from.x), F(from.y), F(from.z), F(to.x), F(to.y), F(to.z), uint32_t(-1), bot.vehicle, 7});
-    const uint32_t answer = g.Scratch();
-    wr(g.base, answer, 0), wr(g.base, answer + 48, 0);
-    g.Call(0x82D14D50 /* GET_SHAPE_TEST_RESULT */, {test, answer, answer + 16, answer + 32, answer + 48});
-    const uint32_t hit = rd(g.base, answer), thing = rd(g.base, answer + 48);
-    const Vec where{AsFloat(rd(g.base, answer + 16)), AsFloat(rd(g.base, answer + 20)), AsFloat(rd(g.base, answer + 24))};
+    const auto [hit, thing, where] = Probe(g, from, to, bot.vehicle, 7, uint32_t(-1));
     if (!hit) continue;
     const uint32_t type = thing && g.Exists(thing) ? g.Call(kGetEntityType, {thing}) : 0, model = type ? g.Call(kGetEntityModel, {thing}) : 0;
     static uint32_t s_told = 0;

@@ -396,27 +396,69 @@ bool LastIsTheirs(const Mission& m, int team) {
 }
 
 // Somebody the player has to take out who is nobody's enemy: a lawyer, a witness who runs. Those nobody fights by
-// himself. Only once there is shooting: it is the player who begins. True while they are at it.
+// himself. It is the player who begins; one who lets them walk on for long leaves it to them. From far off they take the
+// long gun, stay with one until he is down, and leave the one the player aims at to the player. True while they are at it.
 bool HelpsKill(const Mission& m, uint32_t player, uint32_t now) {
+  constexpr uint32_t kSniper = 0x05FC3C11, kInBursts = 0xC6EE6B4C, kShootAt = 0x82D5A4A0;
+  constexpr uint32_t kSingleBullet = 0x82CB2F50, kAimsAt = 0x82D133B8, kWaits = 6000, kBetween = 1700;
+  constexpr float kSees = 110.0f, kFar = 30.0f;
+  struct Sharp {
+    uint32_t target = 0, seen_at = 0, since = 0, order_at = 0, shot_at = 0;
+    bool long_gun = false, told = false;
+  };
+  static std::array<Sharp, kMaxPlayers> s_sharp{};
+  static std::array<uint32_t, 8> s_ours{};  // no enemies until they shot at them
+  static size_t s_next = 0;
+  Sharp& s = s_sharp[player];
   const Game& g = m.g;
-  const Bot& bot = g_match.bots[player - 1];
-  if (g_match.side[player] != g_match.side[0] || !FightIsOn(now) || g.Call(kGetVehiclePedIsIn, {bot.ped, 0}) || g.Call(kCountPedsInCombatWithTarget, {bot.ped})) return false;
+  Bot& bot = g_match.bots[player - 1];
+  const auto away_with_it = [&] {
+    if (s.long_gun) g.Call(kSetCurrentPedWeapon, {bot.ped, bot.weapon, 1});
+    s = {};
+    return false;
+  };
+  if (g_match.side[player] != g_match.side[0] || g.Call(kGetVehiclePedIsIn, {bot.ped, 0}) || g.Call(kCountPedsInCombatWithTarget, {bot.ped})) return away_with_it();
   const Vec at = g.Coords(bot.ped);
   uint32_t target = 0;
-  float least = 80.0f;
+  float best = 1e9f, gap = 0;
   for (const Thing& t : g_things[size_t(g_match.side[0])]) {
     if (t.what != Class::kPerson || t.kind != kDestroy || !t.entity || g.Dead(t.entity)) continue;
-    if (const uint32_t feels = g.Call(kRelationshipBetweenPeds, {t.entity, bot.ped}); feels == 4 || feels == 5) continue;  // an enemy: they fight him anyway
+    if (const uint32_t feels = g.Call(kRelationshipBetweenPeds, {t.entity, bot.ped}); (feels == 4 || feels == 5) && std::find(s_ours.begin(), s_ours.end(), t.entity) == s_ours.end()) continue;  // an enemy: they fight him anyway
     const float away = Distance(t.at, at);
-    if (away < least && g.Call(kHasEntityClearLosToEntity, {bot.ped, t.entity, 17})) least = away, target = t.entity;
+    const float counts = away + (g.Call(kAimsAt, {0, t.entity}) ? 200.0f : 0.0f) - (t.entity == s.target ? 100.0f : 0.0f);
+    if (away < kSees && counts < best && g.Call(kHasEntityClearLosToEntity, {bot.ped, t.entity, 17})) best = counts, gap = away, target = t.entity;
   }
-  if (!target) return false;
-  static std::array<uint32_t, kMaxPlayers> said{};
-  if (said[player] != target) {
-    said[player] = target;
-    REXLOG_INFO("[online] {} helps with somebody who is no enemy, {:.0f} m", bot.name, least);
+  if (!target) return s.target && now - s.seen_at < 1500 ? true : away_with_it();
+  if (!s.since) s.since = std::max(now, 1u);
+  s.seen_at = now;
+  if (!FightIsOn(now) && now - s.since < kWaits) return false;
+  if (s.target != target) {
+    s.target = target, s.order_at = 0, s.shot_at = now;
+    REXLOG_INFO("[online] {} helps with somebody who is no enemy, {:.0f} m{}", bot.name, gap, gap > kFar ? ", with the long gun" : "");
   }
-  Chase(g, player, target, now);
+  if (std::find(s_ours.begin(), s_ours.end(), target) == s_ours.end()) s_ours[s_next++ % s_ours.size()] = target;
+  if (gap < kFar) {
+    Chase(g, player, target, now);
+    return true;
+  }
+  if (!s.long_gun) g.Call(kGiveWeaponToPed, {bot.ped, kSniper, 60, 0, 1}), g.Call(kSetCurrentPedWeapon, {bot.ped, kSniper, 1}), s.long_gun = true;
+  LoadLive(g, bot, target);
+  Provoke(g, bot, target);
+  if (!s.order_at || now - s.order_at > 3500) {
+    g.Call(kShootAt, {bot.ped, target, 4000, kInBursts});
+    s.order_at = now, bot.doing = Doing::kFighting, bot.tasked_at = now;
+  }
+  // What the computer's own people fire does a tenth of the harm and mostly goes wide at such a distance, and he is round
+  // the corner in no time: once they have had him in their sights for a moment, the round is made for them.
+  const uint32_t aims = uint32_t(2300.0f - 1100.0f * bot.skill);
+  if (now - s.shot_at < (s.told ? std::max(aims, kBetween) : aims)) return true;
+  s.shot_at = now;
+  const Vec there = g.Coords(target), way = (there - at) * (1.0f / std::max(gap, 1.0f));
+  const float spread = 0.12f + 0.35f * (1.0f - bot.skill);
+  const Vec from = at + way * 0.9f + Vec{0, 0, 0.55f}, to = there + Vec{Random(-spread, spread), Random(-spread, spread), 0.25f + Random(-spread, spread)};
+  if (!s.told) REXLOG_WARN("[online] {} HELPED: {:.0f} m with the long gun, the round is made for them", bot.name, gap);
+  s.told = true;
+  g.Call(kSingleBullet, {F(from.x), F(from.y), F(from.z), F(to.x), F(to.y), F(to.z), 130, 1, kSniper, bot.ped, 1, 0, F(-1.0f)});
   return true;
 }
 

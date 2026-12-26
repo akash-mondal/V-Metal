@@ -29,26 +29,48 @@ struct Cell {
 };
 
 struct Search {
-  enum State { kIdle, kLooks, kDrives, kRests } state = kIdle;
+  enum State { kIdle, kLooks, kDrives, kRests, kJumps } state = kIdle;
   uint32_t vehicle = 0, until = 0, begun = 0, told_at = 0, seen_at = 0, got_on_at = 0;
   int tries = 0;
   bool things = true;  // what stands about counts as a wall
   bool there = false;  // straight to where they want to get: it is near and may lie in the very yard they stand in
+  // Into a barn, a hall, a walled yard: the lines along which a car gets to the place are felt out from there, and the way
+  // leads to the beginning of one of them.
+  struct Mouth {
+    Vec at;
+    float cost = 0;
+  };
+  bool in = false, arrived = false;
+  std::vector<Mouth> mouths;
+  int turn = 0;  // how many directions have been looked at
+  std::array<float, 120> lines{};
+  int best = -1, mouth = -1;
+  float least = 1e9f;
   Vec origin, goal;
   float half = kHalfWidth, length = 5.0f;  // of the vehicle
+  float wings = 0;                         // a plane's, to each side: over the apron with those
   std::vector<Cell> cells;
   std::unordered_map<uint64_t, int> index;
   std::priority_queue<std::pair<float, int>, std::vector<std::pair<float, int>>, std::greater<>> open;
   std::vector<Vec> way;
   size_t next = 0;
+  // Over an edge and down, where nothing else leads away: which way, how fast at the edge, and how high they started.
+  Vec jump;
+  float jump_speed = 0, jump_from = 0;
 
   static uint64_t Key(const Vec& off) {
     const auto part = [](float v, float size) { return uint64_t(int64_t(std::lround(v / size)) + 4096) & 0xFFFF; };
     return part(off.x, kStep) << 32 | part(off.y, kStep) << 16 | part(off.z, 2.5f);
   }
-  float Left(const Vec& at) const { return there ? Distance2D(at, goal) : 0.0f; }
+  float Left(const Vec& at) const {
+    if (!in) return there ? Distance2D(at, goal) : 0.0f;
+    float left = 1e9f;
+    for (const Mouth& m : mouths) left = std::min(left, Distance2D(at, m.at) + m.cost);
+    return left;
+  }
   void Begin(const Vec& at, bool with_things, bool all_the_way) {
-    origin = at, things = with_things, there = all_the_way;
+    origin = at, things = with_things, there = all_the_way, in = arrived = false;
+    best = mouth = -1, least = 1e9f, turn = 0, mouths.clear();
     cells.clear(), index.clear(), way.clear(), next = 0, open = {};
     cells.push_back({at, -1, 0, false}), index[Key({})] = 0, open.push({0.0f, 0});
   }
@@ -63,6 +85,17 @@ bool RoadAt(const Game& g, const Vec& at) {
   return Distance2D(road, at) < 7.0f && std::fabs(road.z - at.z) < 2.0f;
 }
 
+// The same for a plane: nothing between its wing tips, and level ground.
+bool WingsPass(const Game& g, const Search& s, const Vec& from, const Vec& to, float half) {
+  const float length = Distance2D(from, to);
+  if (length < 0.5f || std::fabs(to.z - from.z) > 0.12f * length + 0.3f) return false;
+  const Vec side = Vec{to.y - from.y, from.x - to.x, 0} * (half / length);
+  for (const float up : {0.9f, 2.0f})
+    for (const float edge : {0.0f, 1.0f, -1.0f, 0.5f, -0.5f})
+      if (const Vec off = side * edge + Vec{0, 0, up}; !LineFree(g, from + off, to + off, s.vehicle, 7, 1 | 2 | 16)) return false;
+  return true;
+}
+
 // Room for a car from one step to the next, over ground it can climb.
 bool Fits(const Game& g, const Search& s, const Vec& from, float dx, float dy, Vec& to, float& harder) {
   constexpr float kHeadroom = 2.0f, kSteepest = 0.42f;
@@ -70,10 +103,13 @@ bool Fits(const Game& g, const Search& s, const Vec& from, float dx, float dy, V
   if (!g.Call(kGetGroundZ, {F(to.x), F(to.y), F(from.z + kHeadroom), g.Scratch()})) return false;
   to.z = AsFloat(rd(g.base, g.Scratch()));
   const float length = Distance2D(from, to);
+  // Nor through a river: a car stands still in a metre of water, for good.
+  if (g.Call(kGetWaterHeight, {F(to.x), F(to.y), F(to.z + 20.0f), g.Scratch()}) && AsFloat(rd(g.base, g.Scratch())) - to.z > 0.7f) return false;
+  if (s.wings > 0) return harder = 0, WingsPass(g, s, from, to, Distance2D(from, s.origin) < 9.0f ? 0.75f * s.wings : s.wings);
   if (std::fabs(to.z - from.z) > kSteepest * length) return false;
   const uint32_t what = s.things ? 1 | 16 : 1;
   const Vec up{0, 0, 0.75f}, side = Vec{dy, -dx, 0} * (s.half / length);
-  for (const float edge : {0.0f, 1.0f, -1.0f})
+  for (const float edge : {0.0f, 1.0f, -1.0f, 0.5f, -0.5f})  // a post is thin
     if (!LineFree(g, from + side * edge + up, to + side * edge + up, s.vehicle, 7, what)) return false;
   // A kerb or a low rail: the wheels may hang on it, so only where nothing else leads on.
   const Vec low{0, 0, 0.35f};
@@ -87,25 +123,100 @@ bool Fits(const Game& g, const Search& s, const Vec& from, float dx, float dy, V
 // Straight from here to a later step, with room to either side.
 bool Straight(const Game& g, const Search& s, const Vec& at, const Vec& to) {
   const float length = Distance2D(at, to);
+  if (s.wings > 0) return WingsPass(g, s, at, to, s.wings);
   if (length < 1.0f || std::fabs(to.z - at.z) > 0.25f * length + 0.8f) return false;
   const Vec up{0, 0, 0.75f}, side = Vec{to.y - at.y, at.x - to.x, 0} * ((s.half + 0.25f) / length);
-  for (const float edge : {0.0f, 1.0f, -1.0f})
+  for (const float edge : {0.0f, 1.0f, -1.0f, 0.5f, -0.5f})
     if (!LineFree(g, at + side * edge + up, to + side * edge + up, s.vehicle, 7, s.things ? 1 | 16 : 1)) return false;
   const Vec low{0, 0, 0.35f};
   return LineFree(g, at + low, to + low, s.vehicle, 7, s.things ? 1 | 16 : 1);
 }
 
+// From the place outwards, every three degrees: how far a car could come from there, straight and on the ground. The middle
+// of each opening is where they drive in. True when all round has been looked at.
+bool Mouths(const Game& g, Search& s) {
+  const int all = int(s.lines.size());
+  const auto end = [&](int k, float far, Vec& to) {
+    const float turn = 6.2831853f * float(k) / float(all);
+    to = s.goal + Vec{std::cos(turn), std::sin(turn), 0} * far;
+    if (!g.Call(kGetGroundZ, {F(to.x), F(to.y), F(s.goal.z + 1.5f + 0.15f * far), g.Scratch()})) return false;
+    to.z = AsFloat(rd(g.base, g.Scratch()));
+    const Vec middle = (s.goal + to) * 0.5f;
+    if (!g.Call(kGetGroundZ, {F(middle.x), F(middle.y), F(middle.z + 2.0f), g.Scratch()})) return false;
+    return std::fabs(AsFloat(rd(g.base, g.Scratch())) - middle.z) < 1.5f && Straight(g, s, s.goal, to);
+  };
+  constexpr float kLengths[] = {30.0f, 25.0f, 20.0f, 15.0f, 10.0f};
+  const float wider = s.wings > 0 ? 2.0f : 1.0f;
+  Vec to;
+  for (int n = 0; n < 15 && s.turn < all; n++, s.turn++) {
+    s.lines[s.turn] = 0;
+    for (const float length : kLengths)
+      if (const float far = length * wider; end(s.turn, far, to)) {
+        s.lines[s.turn] = far;
+        break;
+      }
+  }
+  if (s.turn < all) return false;
+  const auto open = [&](int k) { return s.lines[(k % all + all) % all] > 0; };
+  int first = 0;
+  while (first < all && open(first)) first++;
+  const auto add = [&](int k) {
+    k = (k % all + all) % all;
+    if (s.lines[k] > 0 && end(k, s.lines[k], to)) s.mouths.push_back({to, s.lines[k] < 14.0f * wider ? 40.0f * wider : 30.0f * wider - s.lines[k]});
+  };
+  if (first == all) {  // it lies in the open
+    for (int k = 0; k < all; k += 10) add(k);
+    return true;
+  }
+  for (int k = first; k < first + all;) {
+    if (!open(k)) {
+      k++;
+      continue;
+    }
+    int past = k;
+    while (open(past)) past++;
+    if (past - k <= 14) add((k + past - 1) / 2);
+    else
+      for (int at = k + 4; at < past - 3; at += 5) add(at);
+    k = past;
+  }
+  return true;
+}
+
 // Some steps farther. True when it is over, with or without a way.
 bool Spread(const Game& g, Search& s) {
-  for (int n = 0; n < kAtOnce; n++) {
-    if (s.open.empty() || s.cells.size() > kMostCells) return true;
+  if (s.in && s.turn < int(s.lines.size())) {
+    if (!Mouths(g, s)) return false;
+    if (s.mouths.empty()) return true;
+  }
+  const auto ends = [&] {
+    if (s.best < 0) return true;
+    if (s.in) s.way.push_back(s.mouths[size_t(s.mouth)].at);
+    for (int c = s.best; c >= 0; c = s.cells[c].from) s.way.push_back(s.cells[c].at);
+    std::reverse(s.way.begin(), s.way.end());
+    return true;
+  };
+  for (int n = 0; n < (s.wings > 0 ? 14 : kAtOnce); n++) {
+    if (s.open.empty() || s.cells.size() > kMostCells || ((s.in || s.there) && s.open.top().first > s.least)) return ends();
     const int which = s.open.top().second;
     s.open.pop();
     if (s.cells[which].done) continue;
     s.cells[which].done = true;
     const Vec at = s.cells[which].at;
     const float cost = s.cells[which].cost;
-    if (s.there ? Distance2D(at, s.goal) < 7.0f && std::fabs(at.z - s.goal.z) < 4.0f : RoadAt(g, at)) {
+    if (s.in) {
+      for (size_t k = 0; k < s.mouths.size(); k++) {
+        const Vec& m = s.mouths[k].at;
+        const float far = Distance2D(at, m);
+        if (far > 7.6f || std::fabs(at.z - m.z) > 3.0f || (far > 1.0f && !Straight(g, s, at, m))) continue;
+        // Better to come along the line than across it.
+        const Vec came = m - (s.cells[which].from >= 0 ? s.cells[s.cells[which].from].at : at), on = s.goal - m;
+        const float turn = (came.x * on.x + came.y * on.y) / std::max(1.0f, Distance2D(came, {}) * Distance2D(on, {}));
+        if (const float all = cost + far + s.mouths[k].cost + 12.0f * (1.0f - turn); all < s.least) s.least = all, s.best = which, s.mouth = int(k);
+      }
+    } else if (const Vec up{0, 0, 0.9f}; s.there && s.best < 0 && Distance2D(at, s.goal) < 7.0f && std::fabs(at.z - s.goal.z) < 4.0f && !LineFree(g, at + up, Vec{s.goal.x, s.goal.y, std::max(at.z, s.goal.z - 1.0f)} + up, s.vehicle, 7, 1)) {
+      s.best = which, s.least = cost + 80.0f;  // a wall is in between: only when the way round it is a long one
+    } else if (s.there ? Distance2D(at, s.goal) < 7.0f && std::fabs(at.z - s.goal.z) < 4.0f && LineFree(g, at + up, Vec{s.goal.x, s.goal.y, std::max(at.z, s.goal.z - 1.0f)} + up, s.vehicle, 7, 1) : RoadAt(g, at)) {
       for (int c = which; c >= 0; c = s.cells[c].from) s.way.push_back(s.cells[c].at);
       std::reverse(s.way.begin(), s.way.end());
       return true;
@@ -115,7 +226,7 @@ bool Spread(const Game& g, Search& s) {
         if (!dx && !dy) continue;
         Vec to;
         float length = kStep * (dx && dy ? 1.4142f : 1.0f), harder = 0;
-        if (!Fits(g, s, at, kStep * dx, kStep * dy, to, harder) || Distance2D(to, s.origin) > kFarthest) continue;
+        if (!Fits(g, s, at, kStep * dx, kStep * dy, to, harder) || Distance2D(to, s.origin) > (s.wings > 0 ? 2.0f * kFarthest : kFarthest)) continue;
         length += harder;
         const auto [known, fresh] = s.index.try_emplace(Search::Key(to - s.origin), int(s.cells.size()));
         if (fresh) s.cells.push_back({to, which, cost + length, false});
@@ -127,6 +238,86 @@ bool Spread(const Game& g, Search& s) {
   return false;
 }
 
+// The hold of a ship, a flat roof: no ramp leads down, and whoever has to get the car away from there takes a run and jumps.
+// A side with room for the run, nothing in the way of the flight, and level dry ground below for what is left of the speed.
+bool FindsJump(const Game& g, const Bot& bot, Search& s) {
+  constexpr uint32_t kMapCarsAndThings = 1 | 2 | 16;
+  constexpr float kPulls = 4.5f, kFastest = 15.0f, kDeepest = 22.0f;
+  const Vec at = g.Coords(bot.vehicle);
+  const auto ground = [&](const Vec& p, float from, float& z) { return g.Call(kGetGroundZ, {F(p.x), F(p.y), F(from), g.Scratch()}) && (z = AsFloat(rd(g.base, g.Scratch())), true); };
+  float top;
+  if (!ground(at, at.z + 1.0f, top)) return false;
+  const float heading = AsFloat(g.Call(kGetEntityHeading, {bot.vehicle}));
+  float least = 1e9f;
+  for (int k = 0; k < 24; k++) {
+    const float turn = 0.2618f * float(k), off = std::fabs(std::remainder(float(k) * 15.0f - heading, 360.0f));
+    if (off > 50.0f) continue;  // they stand between things: no room to turn round
+    const Vec dir{-std::sin(turn), std::cos(turn), 0}, side{dir.y, -dir.x, 0};
+    const auto clear = [&](const Vec& from, const Vec& to, float up) {
+      for (const float edge : {0.0f, 1.0f, -1.0f})
+        if (!LineFree(g, from + side * (edge * s.half) + Vec{0, 0, up}, to + side * (edge * s.half) + Vec{0, 0, up}, bot.vehicle, 7, kMapCarsAndThings)) return false;
+      return true;
+    };
+    Vec last{at.x, at.y, top};
+    float run = 0;
+    bool edge = false;
+    for (float d = 1.5f; d <= 60.0f && !edge; d += 1.5f) {
+      Vec on = at + dir * d;
+      if (!ground(on, last.z + 1.5f, on.z) || last.z - on.z > 1.5f) { edge = true; break; }
+      if (!clear(last, on, 0.7f)) break;
+      last = on, run = d;
+    }
+    if (!edge || run < 7.0f) continue;
+    const float speed = std::min(kFastest, std::sqrt(2.0f * kPulls * run));
+    Vec was = last + Vec{0, 0, 0.6f};
+    float down = 0;
+    bool lands = false;
+    for (float t = 0.1f; t < 2.6f; t += 0.1f) {
+      const Vec is{last.x + dir.x * speed * t, last.y + dir.y * speed * t, last.z + 0.6f - 4.9f * t * t};
+      if (!clear(was, is, 0.0f)) {
+        float z;  // the ground itself, or something that stands there
+        lands = ground(is, was.z + 0.5f, z) && std::fabs(z - is.z) < 1.5f && (down = last.z - z) > 1.5f;
+        was = {is.x, is.y, z};
+        break;
+      }
+      was = is;
+    }
+    if (!lands || down > kDeepest) continue;
+    bool level = !(g.Call(kGetWaterHeight, {F(was.x), F(was.y), F(was.z + 20.0f), g.Scratch()}) && AsFloat(rd(g.base, g.Scratch())) > was.z + 0.3f);
+    for (const float on : {5.0f, 10.0f, 15.0f}) {
+      float z;
+      level = level && ground(was + dir * on, was.z + 2.0f, z) && std::fabs(z - was.z) < 1.0f;
+    }
+    if (!level || !clear(was, was + dir * 15.0f, 0.9f)) continue;
+    const float cost = down + 0.3f * off - 0.2f * std::min(run, 20.0f);
+    if (cost < least) least = cost, s.jump = dir, s.jump_speed = speed, s.jump_from = top;
+  }
+  return least < 1e8f;
+}
+
+// True while they are at it.
+bool Jumps(const Game& g, Bot& bot, Search& s, uint32_t now) {
+  constexpr uint32_t kStraight = 1u << 24, kIsVehicleOnAllWheels = 0x82D50260;
+  const Vec at = g.Coords(bot.vehicle);
+  const bool over = at.z < s.jump_from - 1.0f;
+  if (over ? now - s.told_at > 1500 && g.Call(kIsVehicleOnAllWheels, {bot.vehicle}) : now - s.begun > 20000) {
+    REXLOG_INFO("[online] {} {} at {:.0f} {:.0f} {:.0f}", bot.name, over ? "is down" : "does not come to jump", at.x, at.y, at.z);
+    return bot.doing = Doing::kNothing, bot.detour = 0, false;
+  }
+  if (over) return now - s.told_at < 12000;
+  s.told_at = now;  // since when they are in the air
+  const float want = std::atan2(-s.jump.x, s.jump.y) * 57.29578f, heading = AsFloat(g.Call(kGetEntityHeading, {bot.vehicle})), off = std::remainder(want - heading, 360.0f);
+  const float going = AsFloat(g.Call(kGetEntitySpeed, {bot.vehicle}));
+  if (bot.doing != Doing::kElsewhere || now - bot.tasked_at > 3000) {
+    const Vec far = at + s.jump * 80.0f;
+    g.Call(kTaskVehicleDriveToCoord, {bot.ped, bot.vehicle, F(far.x), F(far.y), F(at.z), F(s.jump_speed + 5.0f), F(1.0f), 0, kStraight, F(2.0f), F(60.0f)});
+    bot.doing = Doing::kElsewhere, bot.tasked_at = now;
+  }
+  if (std::fabs(off) > 1.0f) g.Call(kSetEntityHeading, {bot.vehicle, F(heading + std::clamp(off, -8.0f, 8.0f))});
+  if (std::fabs(off) < 12.0f && going < s.jump_speed) g.Call(kSetVehicleForwardSpeed, {bot.vehicle, F(std::min(s.jump_speed, going + 2.2f))});
+  return true;
+}
+
 }  // namespace
 
 bool LooksForWayOut(const Bot& bot) {
@@ -136,7 +327,76 @@ bool LooksForWayOut(const Bot& bot) {
 
 bool OnWayOut(const Bot& bot) {
   const Search& s = g_search[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
-  return s.state == Search::kDrives && s.vehicle == bot.vehicle;
+  return (s.state == Search::kDrives || s.state == Search::kJumps) && s.vehicle == bot.vehicle;
+}
+
+namespace {
+
+void Measure(const Game& g, const Bot& bot, Search& s) {
+  constexpr uint32_t kGetModelDimensions = 0x82C88388;
+  const uint32_t out = g.Scratch();
+  g.Call(kGetModelDimensions, {bot.vehicle_model, out, out + 16});
+  const auto size = [&](uint32_t i) { return AsFloat(rd(g.base, out + 16 + 4 * i)) - AsFloat(rd(g.base, out + 4 * i)); };
+  s.half = std::clamp(0.5f * size(0), 0.8f, 1.45f), s.length = std::clamp(size(1), 3.0f, 14.0f);
+}
+
+}  // namespace
+
+// To a place with walls round it, by the side that is open. WayOut does it from here on; when that is over, CameIn tells
+// whether they stand before the opening, and from where the line leads in.
+void LookForWayIn(const Game& g, Bot& bot, const Vec& to, uint32_t now) {
+  Search& s = g_search[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  s = {}, s.vehicle = bot.vehicle, s.seen_at = s.begun = now;
+  const Vec at = g.Coords(bot.vehicle);
+  const auto ground = [&](const Vec& p) { return Vec{p.x, p.y, g.Call(kGetGroundZ, {F(p.x), F(p.y), F(p.z + 1.0f), g.Scratch()}) ? AsFloat(rd(g.base, g.Scratch())) : p.z - 0.6f}; };
+  Measure(g, bot, s);
+  s.goal = ground(to), s.state = Search::kLooks;
+  s.Begin(ground(at), true, true);
+  s.in = true;
+  Halt(g, bot, now);
+}
+
+// For a plane that has landed: over the apron and into the hangar. 0 as long as it is looked for, then 1 with the corners,
+// the next one last, or -1.
+int WayOverApron(const Game& g, Bot& bot, const Vec& to, float half, uint32_t now, std::vector<Vec>& corners) {
+  Search& s = g_search[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  if (s.state != Search::kLooks || !s.in || s.wings <= 0 || s.vehicle != bot.vehicle || Distance2D(s.goal, to) > 3.0f || now - s.seen_at > 3000) {
+    LookForWayIn(g, bot, to, now);
+    s.wings = half;
+    return 0;
+  }
+  s.seen_at = now;
+  if (!Spread(g, s)) return 0;
+  REXLOG_INFO("[online] {} {} over the apron from {:.0f} {:.0f}, after {} places and {} ms: {} ways into it, {} steps, wings {:.0f} m to each side", bot.name, s.way.empty() ? "finds no way" : "finds the way", s.origin.x, s.origin.y, s.cells.size(), now - s.begun,
+              s.mouths.size(), s.way.size(), half);
+  s.state = Search::kIdle;
+  if (s.way.empty()) return -1;
+  corners.clear();
+  for (size_t i = 0; i + 1 < s.way.size();) {
+    size_t far = s.way.size() - 1;
+    while (far > i + 1 && !Straight(g, s, s.way[i], s.way[far])) far--;
+    corners.push_back(s.way[i = far]);
+  }
+  corners.push_back(s.goal);
+  std::reverse(corners.begin(), corners.end());
+  return 1;
+}
+
+bool LostWayIn(const Bot& bot) {
+  const Search& s = g_search[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  return s.in && !s.arrived && s.state == Search::kIdle;
+}
+
+// The opening they are after, whether they get there or not.
+void SawWayIn(const Bot& bot, Vec& at) {
+  const Search& s = g_search[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  if (s.in && s.mouth >= 0 && size_t(s.mouth) < s.mouths.size()) at = s.mouths[size_t(s.mouth)].at;
+}
+
+bool CameIn(const Bot& bot, Vec& from) {
+  const Search& s = g_search[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  if (!s.in || !s.arrived || s.mouth < 0) return false;
+  return from = s.mouths[size_t(s.mouth)].at, true;
 }
 
 // True while they are at it. Asked every time a car wants to get on somewhere; it begins only for one that does not.
@@ -161,12 +421,10 @@ bool WayOut(const Game& g, Bot& bot, const Vec& to, uint32_t now) {
       float off = 0;
       if (g.Call(kGetClosestVehicleNodeWithHeading, {F(at.x), F(at.y), F(at.z), out, out + 12, kPublic, F(3.0f), 0})) off = std::fabs(AsFloat(rd(g.base, out + 8)) - at.z);
       if (bot.detour < (off > 4.0f ? 1 : 3)) return false;
+      if (Distance2D(at, to) >= kNear && RoadAt(g, at)) return rest(kRest / 4), false;  // held up in the street
       float ground = at.z - 0.6f;
       if (g.Call(kGetGroundZ, {F(at.x), F(at.y), F(at.z + 1.0f), out})) ground = AsFloat(rd(g.base, out));
-      constexpr uint32_t kGetModelDimensions = 0x82C88388;
-      g.Call(kGetModelDimensions, {bot.vehicle_model, out, out + 16});
-      const auto size = [&](uint32_t i) { return AsFloat(rd(g.base, out + 16 + 4 * i)) - AsFloat(rd(g.base, out + 4 * i)); };
-      s.half = std::clamp(0.5f * size(0), 0.8f, 1.45f), s.length = std::clamp(size(1), 3.0f, 14.0f);
+      Measure(g, bot, s);
       s.begun = now, s.tries++, s.state = Search::kLooks, s.goal = to;
       s.Begin({at.x, at.y, ground}, true, Distance2D(at, to) < kNear);
       return Halt(g, bot, now), true;
@@ -176,20 +434,28 @@ bool WayOut(const Game& g, Bot& bot, const Vec& to, uint32_t now) {
         if (now - bot.tasked_at > 2500) bot.doing = Doing::kNothing;  // the brakes come off by themselves
         return Halt(g, bot, now), true;
       }
-      if (s.way.empty() && s.things) {  // round what stands there is no way: through it
+      if (s.way.empty() && s.things && !s.in) {  // round what stands there is no way: through it
         s.Begin(s.origin, false, s.there);
         return true;
       }
-      if (s.way.empty() && s.there && Distance2D(at, to) > 40.0f) {  // not from here: over the roads, then
+      if (s.way.empty() && s.there && !s.in && Distance2D(at, to) > 40.0f) {  // not from here: over the roads, then
         s.Begin(s.origin, true, false);
         return true;
       }
-      REXLOG_INFO("[online] {} {} from {:.0f} {:.0f} {:.0f}, after {} places and {} ms: {} steps to {:.0f} {:.0f} {:.0f}", bot.name, s.way.size() < 2 ? "finds no way out" : s.there ? "finds the way there" : "finds a way out", s.origin.x, s.origin.y, s.origin.z,
+      REXLOG_INFO("[online] {} {} from {:.0f} {:.0f} {:.0f}, after {} places and {} ms: {} steps to {:.0f} {:.0f} {:.0f}", bot.name, s.way.size() < 2 ? "finds no way out" : s.in ? "finds the way in" : s.there ? "finds the way there" : "finds a way out", s.origin.x, s.origin.y, s.origin.z,
                   s.cells.size(), now - s.begun, s.way.size(), s.way.empty() ? 0.0f : s.way.back().x, s.way.empty() ? 0.0f : s.way.back().y, s.way.empty() ? 0.0f : s.way.back().z);
       bot.doing = Doing::kNothing;
+      if (s.way.empty() && !s.in && g.Call(kGetPedInVehicleSeat, {bot.vehicle, kNone, 0}) == bot.ped && FindsJump(g, bot, s)) {
+        REXLOG_INFO("[online] {} takes a run and jumps from {:.0f} {:.0f} {:.0f} towards {:.0f} degrees, at {:.0f} m/s", bot.name, at.x, at.y, at.z, std::fmod(std::atan2(-s.jump.x, s.jump.y) * 57.29578f + 360.0f, 360.0f), s.jump_speed);
+        s.state = Search::kJumps, s.begun = s.told_at = now;
+        return true;
+      }
       if (s.way.size() < 2) return rest(s.way.empty() ? 2 * kRest : kRest / 2), false;  // none, or the car is on a road already
       s.state = Search::kDrives, s.next = 1, s.got_on_at = now, s.until = now + 20000 + uint32_t(1500 * s.way.size()), s.told_at = 0;
       return true;
+    case Search::kJumps:
+      if (Jumps(g, bot, s, now)) return true;
+      return s.state = Search::kIdle, s.tries = 0, false;
     case Search::kDrives: {
       if (s.there && Distance2D(s.goal, to) > 20.0f) return bot.doing = Doing::kNothing, s.state = Search::kIdle, false;  // it has moved
       const size_t before = s.next;
@@ -198,7 +464,7 @@ bool WayOut(const Game& g, Bot& bot, const Vec& to, uint32_t now) {
       if (s.next != before) s.got_on_at = now;
       if (s.next >= s.way.size()) {
         REXLOG_INFO("[online] {} has come the way out to {:.0f} {:.0f} {:.0f}, after {} ms", bot.name, at.x, at.y, at.z, now - s.begun);
-        bot.detour = 0, bot.nearer_at = now, bot.doing = Doing::kNothing;
+        bot.detour = 0, bot.nearer_at = now, bot.doing = Doing::kNothing, s.arrived = true;
         return rest(kRest / 2), false;
       }
       // As far ahead as it goes straight: a long truck cannot follow every corner of the steps.
@@ -218,7 +484,10 @@ bool WayOut(const Game& g, Bot& bot, const Vec& to, uint32_t now) {
       // Slower where it turns.
       const Vec in = goal - at, out = aim + 1 < s.way.size() ? s.way[aim + 1] - goal : in;
       const float turn = (in.x * out.x + in.y * out.y) / std::max(1.0f, Distance2D(in, {}) * Distance2D(out, {}));
-      g.Call(kTaskVehicleDriveToCoord, {bot.ped, bot.vehicle, F(goal.x), F(goal.y), F(goal.z), F(turn > 0.9f ? 8.0f : 5.0f), F(1.0f), 0, kStraight, F(2.0f), F(15.0f)});
+      // The game's driver stands as soon as his nose is there, while a step counts for the middle: with a truck each would
+      // wait for the other.
+      const float left = Distance2D(in, {}), nose = s.length > 7.0f && left > 1.0f ? 0.5f * s.length / left : 0.0f;
+      g.Call(kTaskVehicleDriveToCoord, {bot.ped, bot.vehicle, F(goal.x + in.x * nose), F(goal.y + in.y * nose), F(goal.z), F(turn > 0.9f ? 8.0f : 5.0f), F(1.0f), 0, kStraight, F(2.0f), F(15.0f)});
       bot.goal = to, bot.asked = to, bot.leg_end = goal, bot.doing = Doing::kElsewhere, bot.tasked_at = s.told_at = std::max(now, 1u), bot.nearer_at = now;
       return true;
     }

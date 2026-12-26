@@ -460,9 +460,10 @@ bool SeesToGuards(const Mission& m, uint32_t player, uint32_t now) {
   if (Distance2D(goal, a.goal) > 40.0f) a = {}, a.goal = goal;
   if (a.goes_on_until && int32_t(a.goes_on_until - now) > 0) return false;
   // A few steps from a place that only wants one of them there: onto it, whoever shoots, before they turn to the guards.
-  if (const Thing& t = g_errands[player].thing; OneStepsOnto(m, player, t)) {
+  // Nor is a lock they have before them left for later: it takes one shot.
+  if (const Thing& t = g_errands[player].thing; OneStepsOnto(m, player, t) || (OnErrand(player) && t.what == Class::kObject && t.kind == kWork)) {
     const Vec at = g.Coords(bot.ped);
-    if (Distance2D(at, t.at) < 14.0f && std::fabs(at.z - t.at.z) < 3.0f) {
+    if (t.what == Class::kObject ? LockInSight(m, player, t.which) : Distance2D(at, t.at) < 14.0f && std::fabs(at.z - t.at.z) < 3.0f) {
       if (!a.steps_at || now - a.steps_at > 40000) a.steps_at = std::max(now, 1u);
       if (now - a.steps_at < 12000) return false;
     }

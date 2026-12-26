@@ -224,6 +224,141 @@ void KeepWorld(const Game& g, uint32_t now) {
   }
 }
 
+namespace {
+
+// To turn round where the road is narrow: on and back in short strokes at a walk, and never over an edge. The game's own
+// drivers go to and fro at such a place for half a minute, and down the slope beside it in the end.
+struct Turn {
+  uint32_t vehicle = 0, called_at = 0, round_since = 0, asked_at = 0, begun = 0, stroke_at = 0, over_at = 0;
+  Vec round, from, over;  // round: where they stand about; over: where they have turned last
+  float want = 0, turned_to = 0, front = 4, back = 4, half = 1;
+  int on = 1, side = 1, strokes = 0, in_vain = 0;
+};
+
+// Whether there is ground that can be driven on, and nothing on it, where the next step of the stroke goes.
+bool RoomFor(const Game& g, const Turn& t, uint32_t vehicle, const Vec& at, float heading, int on, int side) {
+  constexpr uint32_t kMapCarsAndThings = 1 | 2 | 16;
+  const float turn = (heading + float(side * on) * 12.0f) * 0.0174533f, reach = on > 0 ? t.front : t.back;
+  const Vec ahead{-std::sin(turn) * float(on), std::cos(turn) * float(on), 0}, beside{-ahead.y, ahead.x, 0}, up{0, 0, 0.4f};
+  const uint32_t out = g.Scratch();
+  if (!g.Call(kGetGroundZ, {F(at.x), F(at.y), F(at.z + 1.0f), out})) return false;
+  const float ground = AsFloat(rd(g.base, out));
+  for (const float edge : {-t.half, 0.0f, t.half})
+    if (!LineFree(g, at + beside * edge + up, at + beside * edge + ahead * (reach + 2.0f) + up, vehicle, 7, kMapCarsAndThings)) return false;
+  for (const float far : {1.2f, 2.6f})
+    for (const float edge : {-t.half, t.half}) {
+      const Vec there = at + beside * edge + ahead * (reach + far);
+      if (!g.Call(kGetGroundZ, {F(there.x), F(there.y), F(at.z + 4.0f), out}) || std::fabs(AsFloat(rd(g.base, out)) - ground) > 0.35f * (reach + far) + 0.5f) return false;
+    }
+  return true;
+}
+
+// A slope or a drop beside the road, near enough to get to in one turn.
+bool EdgeBeside(const Game& g, const Vec& at, float heading) {
+  const float turn = heading * 0.0174533f;
+  const Vec beside{std::cos(turn), std::sin(turn), 0};
+  const uint32_t out = g.Scratch();
+  for (const float side : {-1.0f, 1.0f}) {
+    float before = at.z;
+    for (const float far : {5.0f, 9.0f, 13.0f}) {
+      const Vec there = at + beside * (side * far);
+      if (!g.Call(kGetGroundZ, {F(there.x), F(there.y), F(before + 2.0f), out})) break;  // a wall or a bank
+      const float ground = AsFloat(rd(g.base, out));
+      if (before - ground > (far < 6.0f ? 3.6f : 2.6f)) return true;
+      before = ground;
+    }
+  }
+  return false;
+}
+
+// True while they are at it.
+bool TurnsRound(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t now) {
+  constexpr uint32_t kGetModelDimensions = 0x82C88388, kOnLeft = 7, kOnRight = 8, kBackWheelsLeft = 13, kBackWheelsRight = 14;
+  static std::array<Turn, kMaxPlayers> turns;
+  Turn& t = turns[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  if (t.vehicle != bot.vehicle || now - t.called_at > 3000) t = {bot.vehicle};
+  t.called_at = now;
+  const float heading = AsFloat(g.Call(kGetEntityHeading, {bot.vehicle}));
+  const auto off = [&](float want) { return std::remainder(want - heading, 360.0f); };  // to the left above 0
+  if (!t.begun) {
+    if (!t.round_since || Distance2D(at, t.round) > 8.0f) t.round = at, t.round_since = std::max(now, 1u);
+    if (now - t.asked_at < 1000 || Distance2D(at, to) < 60.0f || AsFloat(g.Call(kGetEntitySpeed, {bot.vehicle})) > 3.0f) return false;
+    t.asked_at = now;
+    if (Flies(g, bot.vehicle) || g.Call(kIsThisModelABoat, {bot.vehicle_model}) || g.Call(kIsThisModelABike, {bot.vehicle_model}) || TrailerOf(g, bot.vehicle)) return false;
+    const uint32_t out = g.Scratch();
+    if (!g.Call(kGetClosestVehicleNodeWithHeading, {F(at.x), F(at.y), F(at.z), out, out + 12, 1, F(3.0f), 0})) return false;
+    const Vec node{AsFloat(rd(g.base, out)), AsFloat(rd(g.base, out + 4)), AsFloat(rd(g.base, out + 8))};
+    if (Distance2D(node, at) > 8.0f || std::fabs(node.z - at.z) > 3.5f) return false;
+    // Along the road, the way that leads there rather. Turned that way and the driver turns back: the road leads there the other way.
+    const float along = AsFloat(rd(g.base, out + 12)), there = std::remainder(HeadingOf(to - at) - along, 360.0f);
+    const bool stands = now - t.round_since > 5000;
+    float want = std::fabs(there) < 90.0f ? along : along + 180.0f;
+    const bool again = t.over_at && Distance2D(at, t.over) < 40.0f;
+    if (!again) t.strokes = 0;
+    if (again) {
+      want = t.turned_to;
+      if (t.strokes < 0 || std::fabs(off(want)) < 100.0f || !stands) return false;
+      want += 180.0f, t.strokes = -1;  // once
+    } else if (std::fabs(std::fabs(there) - 90.0f) < 15.0f) {
+      return false;  // no telling
+    }
+    if (std::fabs(off(want)) < 100.0f || !(stands || EdgeBeside(g, at, heading))) return false;
+    g.Call(kGetModelDimensions, {bot.vehicle_model, out, out + 16});
+    t.half = std::clamp(0.5f * (AsFloat(rd(g.base, out + 16)) - AsFloat(rd(g.base, out))), 0.7f, 1.6f);
+    t.back = std::clamp(-AsFloat(rd(g.base, out + 4)), 1.5f, 8.0f), t.front = std::clamp(AsFloat(rd(g.base, out + 20)), 1.5f, 8.0f);
+    t.want = want, t.side = off(want) > 0 ? 1 : -1, t.begun = std::max(now, 1u), t.in_vain = 0;
+    if (t.strokes >= 0) t.strokes = 0;
+    t.on = RoomFor(g, t, bot.vehicle, at, heading, 1, t.side) ? 1 : -1, t.stroke_at = 0;
+    REXLOG_INFO("[online] {} turns round at {:.0f} {:.0f} {:.0f}, from {:.0f} to {:.0f} degrees", bot.name, at.x, at.y, at.z, heading, std::fmod(want + 360.0f, 360.0f));
+  }
+  const auto end = [&](bool done) {
+    if (!done) REXLOG_INFO("[online] {} does not get round at {:.0f} {:.0f}, {:.0f} degrees are left", bot.name, at.x, at.y, std::fabs(off(t.want)));
+    if (done) REXLOG_INFO("[online] {} has turned round after {} ms", bot.name, now - t.begun);
+    t.over = at, t.over_at = std::max(now, 1u), t.turned_to = t.want, t.begun = 0, t.round = at, t.round_since = std::max(now, 1u);
+    bot.doing = Doing::kNothing, bot.detour = 0, bot.looked_at = now, bot.was_at = at, bot.nearer_at = now;
+    return false;
+  };
+  if (std::fabs(off(t.want)) < 28.0f) return end(true);
+  if (now - t.begun > 45000 || t.in_vain > 3) return end(false);
+  const float moved = Distance2D(at, t.from);
+  const bool room = RoomFor(g, t, bot.vehicle, at, heading, t.on, t.side);
+  if (!t.stroke_at || moved > 5.0f || now - t.stroke_at > 4000 || (!room && now - t.stroke_at > 400)) {
+    if (t.stroke_at) t.on = -t.on, t.in_vain = moved < 0.5f ? t.in_vain + 1 : 0, t.strokes += t.strokes >= 0;
+    t.stroke_at = std::max(now, 1u), t.from = at;
+    g.Call(kTaskVehicleTempAction, {bot.ped, bot.vehicle, t.on > 0 ? (t.side > 0 ? kOnLeft : kOnRight) : (t.side > 0 ? kBackWheelsRight : kBackWheelsLeft), 5000});
+  }
+  if (RoomFor(g, t, bot.vehicle, at, heading, t.on, t.side)) g.Call(kSetVehicleForwardSpeed, {bot.vehicle, F(t.on > 0 ? 2.4f : -2.4f)});
+  bot.doing = Doing::kNothing, bot.looked_at = now, bot.was_at = at, bot.nearer_at = now;
+  return true;
+}
+
+// How fast they may come to what is ahead: where the road does not go on straight they have to be slow by the time they are
+// there. A crossing is no bend as long as one of its roads goes on.
+float SpeedForBend(const Game& g, const Vec& at, float heading, float speed, float in_it) {
+  constexpr uint32_t kGetNthClosestNode = 0x82CE4C78;  // with its heading
+  constexpr float kBrakes = 3.5f;
+  const uint32_t out = g.Scratch();
+  const float turn = heading * 0.0174533f, farthest = 15.0f + 2.0f * speed;
+  float may = 100.0f;
+  for (float far = 20.0f; far <= farthest; far += 15.0f) {
+    const Vec there = at + Vec{-std::sin(turn), std::cos(turn), 0} * far;
+    bool on = false;
+    for (uint32_t nth = 1; nth <= 5 && !on; nth++) {
+      if (!g.Call(kGetNthClosestNode, {F(there.x), F(there.y), F(there.z), nth, out, out + 12, out + 16, 1, F(3.0f), 0})) return may;  // not loaded that far
+      const Vec off = there - Vec{AsFloat(rd(g.base, out)), AsFloat(rd(g.base, out + 4)), AsFloat(rd(g.base, out + 8))};
+      const float along = AsFloat(rd(g.base, out + 12)), way = along * 0.0174533f;
+      if (Distance2D(off, {}) > 60.0f) break;
+      on = std::fabs(std::remainder(along - heading, 180.0f)) < 22.0f && std::fabs(off.x * std::cos(way) + off.y * std::sin(way)) < 9.0f;
+    }
+    if (on) continue;
+    may = std::sqrt(in_it * in_it + 2.0f * kBrakes * std::max(0.0f, far - 10.0f));
+    break;
+  }
+  return may;
+}
+
+}  // namespace
+
 // A long way by road, driven as the game's own drivers do it when they are in a hurry: past the others,
 // through the lights, and on after a bump. Called all the time.
 void RoadTo(const Game& g, Bot& bot, const Vec& to, float speed, uint32_t now, const Vec* middle) {
@@ -232,15 +367,22 @@ void RoadTo(const Game& g, Bot& bot, const Vec& to, float speed, uint32_t now, c
   constexpr uint32_t kBackLeft = 13, kBackRight = 14, kBack = 28, kSetDriveTaskCruiseSpeed = 0x82D3D9E0;
   const Vec at = g.Coords(bot.vehicle);
   ForGates(g, bot, to, now);
+  // A truck or a bus does not get round the bends of a mountain road at a sports car's pace.
+  bool heavy = false;
+  if (const uint32_t out = g.Scratch(); !middle && speed > 23.0f) {
+    g.Call(0x82C88388 /* GET_MODEL_DIMENSIONS */, {bot.vehicle_model, out, out + 16});
+    if (AsFloat(rd(g.base, out + 20)) - AsFloat(rd(g.base, out + 4)) > 7.5f) speed = 23.0f, heavy = true;
+  }
   if (bot.backing_until) {
     if (int32_t(now - bot.backing_until) < 0) return;
     bot.backing_until = 0, bot.looked_at = now, bot.was_at = at, bot.doing = Doing::kNothing;
   }
-  // Near it, and the roads do not get them there: over the ground.
-  if (!middle && Distance2D(at, to) < 170.0f && (bot.detour >= 3 || LooksForWayOut(bot) || OnWayOut(bot)) && WayOut(g, bot, to, now)) {
+  // Near it, and the roads do not get them there: over the ground. So they get out of a yard, too, to the first road outside.
+  if (!middle && (bot.detour >= 3 || LooksForWayOut(bot) || OnWayOut(bot)) && WayOut(g, bot, to, now)) {
     bot.looked_at = now, bot.was_at = at;
     return;
   }
+  if (!middle && TurnsRound(g, bot, at, to, now)) return;
   // Backed off once and up against the next thing a little further on: that is not getting on either.
   struct Still {
     Vec at, round;  // round: where it began to go to and fro
@@ -336,33 +478,89 @@ void RoadTo(const Game& g, Bot& bot, const Vec& to, float speed, uint32_t now, c
     bot.backing_until = now + 1600;
     return;
   }
-  const float away = std::max(Distance2D(at, to), !middle && std::fabs(at.z - to.z) > 8.0f ? 150.0f : 0.0f), arrives = std::min(speed, 5.0f + 0.22f * away);  // and does not end in the wall behind the place
-  // A long way is driven on the roads everybody takes: the shortest one may be a hikers' path through a canyon. From where
-  // no such road is near they take any, until they come to one.
-  struct Open {
+  // A winding road is driven slower: the game's drivers take the bends of a mountain as they come, and one in ten ends below it.
+  // How much it has wound over the last hundred metres tells best what comes.
+  struct Bends {
+    Vec at;
+    float heading = 0, turned = 0, set = 0, may = 100.0f;
     uint32_t looked_at = 0;
+  };
+  static std::array<Bends, kMaxPlayers> bends;
+  Bends& bend = bends[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  if (const float went = Distance2D(at, bend.at); went > 10.0f) {
+    const float heading = AsFloat(g.Call(kGetEntityHeading, {bot.vehicle}));
+    bend.turned = went > 60.0f ? 0.0f : 0.9f * bend.turned + std::fabs(std::remainder(heading - bend.heading, 360.0f));
+    bend.at = at, bend.heading = heading;
+  }
+  if (!middle && now - bend.looked_at > 250) {
+    bend.looked_at = now;
+    const float going = AsFloat(g.Call(kGetEntitySpeed, {bot.vehicle}));
+    bend.may = going > 9.0f ? SpeedForBend(g, at, AsFloat(g.Call(kGetEntityHeading, {bot.vehicle})), going, heavy ? 10.0f : 14.0f) : 100.0f;
+  }
+  if (!middle) speed = std::min({speed, std::max(16.0f, 40.0f - 0.27f * bend.turned), bend.may});
+  const float away = std::max(Distance2D(at, to), !middle && std::fabs(at.z - to.z) > 8.0f ? 150.0f : 0.0f), arrives = std::min(speed, 5.0f + 0.22f * away);  // and does not end in the wall behind the place
+  // A long way is driven on the roads everybody takes: the shortest one may be a hikers' path over a mountain. That is
+  // settled where they set off, on whatever road that is, and kept: to change one's mind on the way is to turn round. The
+  // roads the job has closed to the traffic are opened for them, as the map has them: with all of them closed a track up the
+  // mountain is as good as the road. Only when they get no farther they take whatever there is for a while.
+  struct Open {
+    uint32_t looked_at = 0, any_until = 0, goal_at = 0;
     bool road = false, asked = false;
+    Vec any_from;  // where they were held up; again thereabouts, and it is for a longer way
+    int held = 0;
   };
   static std::array<Open, kMaxPlayers> opens;
   Open& open = opens[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
   if (now - open.looked_at > 2000) {
-    const uint32_t out = g.Scratch();
+    if (now - open.looked_at > 20000) open.road = false, open.goal_at = 0;  // another drive
     open.looked_at = now;
-    open.road = !middle && away > 900.0f && bot.detour < 3 && g.Call(kGetClosestVehicleNodeWithHeading, {F(at.x), F(at.y), F(at.z), out, out + 12, 0, F(3.0f), 0});
-    if (open.road) {
-      const Vec node{AsFloat(rd(g.base, out)), AsFloat(rd(g.base, out + 4)), AsFloat(rd(g.base, out + 8))};
-      open.road = Distance2D(node, at) < 20.0f && std::fabs(node.z - at.z) < 5.0f;
+    const bool was = open.road, far = !middle && away > (was ? 300.0f : 900.0f);
+    if (far && was && bot.detour >= 5) open.held = open.any_until && Distance2D(at, open.any_from) < 250.0f ? std::min(open.held + 1, 5) : 1, open.any_until = now + 90000, open.any_from = at;
+    // Past it they are back on the road: over a mountain the short way ends in a ditch.
+    if (int32_t(open.any_until - now) > 0 && Distance2D(at, open.any_from) > 60.0f * float(open.held)) open.any_until = std::max(now, 1u);
+    if (!far || int32_t(open.any_until - now) > 0) {
+      open.road = false;
+    } else if (!open.road) {
+      const uint32_t out = g.Scratch();
+      if (g.Call(kGetClosestVehicleNodeWithHeading, {F(at.x), F(at.y), F(at.z), out, out + 12, 1, F(3.0f), 0})) {
+        const Vec node{AsFloat(rd(g.base, out)), AsFloat(rd(g.base, out + 4)), AsFloat(rd(g.base, out + 8))};
+        open.road = Distance2D(node, at) < 20.0f && std::fabs(node.z - at.z) < 6.0f;
+        constexpr uint32_t kGetNodeProperties = 0x82CE4D40, kSetRoadsBackToOriginal = 0x82CFA4C8, kIsOff = 8;
+        const auto closed = [&] { return g.Call(kGetNodeProperties, {F(node.x), F(node.y), F(node.z), out, out + 4}) && rd(g.base, out + 4) & kIsOff; };
+        if (open.road && g_match.mode == Mode::kMission && closed()) {
+          constexpr float kWide = 1800.0f;
+          g.Call(kSetRoadsBackToOriginal, {F(at.x - kWide), F(at.y - kWide), F(-200.0f), F(at.x + kWide), F(at.y + kWide), F(1000.0f)});
+          REXLOG_INFO("[online] {} is on a road the job has closed, at {:.0f} {:.0f}: {}", bot.name, at.x, at.y, closed() ? "the map has it closed, too" : "it is open again");
+        }
+      }
     }
+    // The job closes roads to the traffic, and with the only one into the port among them no road leads there: the game's
+    // drivers make straight for it then, through gardens and walls. So all of them between here and there are opened; now
+    // and then again, for the next step of the job may close others.
+    if (open.road && g_match.mode == Mode::kMission && (!open.goal_at || now - open.goal_at > 30000)) {
+      constexpr uint32_t kSetRoadsBackToOriginal = 0x82CFA4C8;
+      constexpr float kWide = 900.0f;
+      if (!open.goal_at) bot.doing = Doing::kNothing;  // a way they have been told before was found without them
+      open.goal_at = std::max(now, 1u);
+      g.Call(kSetRoadsBackToOriginal, {F(std::min(at.x, to.x) - kWide), F(std::min(at.y, to.y) - kWide), F(-200.0f), F(std::max(at.x, to.x) + kWide), F(std::max(at.y, to.y) + kWide), F(1000.0f)});
+    }
+    if (far && was != open.road) REXLOG_INFO("[online] {} {} from {:.0f} {:.0f} on, {:.0f} m", bot.name, open.road ? "keeps to the public roads" : "takes any road", at.x, at.y, away);
   }
   if (bot.doing == Doing::kElsewhere && (open.asked || !open.road) && Distance2D(bot.asked, to) < (middle ? 8.0f : 15.0f + 0.12f * away) && now - bot.tasked_at < (middle ? 5000u : 30000u)) {
-    if (away < 4.6f * speed) g.Call(kSetDriveTaskCruiseSpeed, {bot.ped, F(arrives)});
+    if (away < 4.6f * speed || std::fabs(arrives - bend.set) > 2.0f) g.Call(kSetDriveTaskCruiseSpeed, {bot.ped, F(arrives)}), bend.set = arrives;
     return;
   }
   g.Call(kSetDriverAbility, {bot.ped, F(1.0f)});
   constexpr uint32_t kShortCuts = 1u << 18, kSwitchedOff = 1u << 21;
   constexpr uint32_t kStraight = 1u << 24 | 4 | 16;  // the small things that lie about down there slow them to a walk otherwise
-  g.Call(kTaskVehicleDriveToCoord, {bot.ped, bot.vehicle, F(to.x), F(to.y), F(to.z), F(arrives), F(1.0f), 0, middle ? kStraight : open.road ? kHurry & ~(kShortCuts | kSwitchedOff) : kHurry, F(middle ? 3.0f : 5.0f), F(middle ? 6.0f : 25.0f)});
-  bot.asked = bot.leg_end = to, bot.doing = Doing::kElsewhere, bot.tasked_at = now, open.asked = open.road;
+  // The middle of a wide zone may lie high in the air, and the way to a place up there goes over the mountain: down to its road.
+  float height = to.z;
+  if (const uint32_t out = g.Scratch(); !middle && away > 300.0f && g.Call(kGetClosestVehicleNodeWithHeading, {F(to.x), F(to.y), F(to.z), out, out + 12, 0, F(3.0f), 0})) {
+    const Vec node{AsFloat(rd(g.base, out)), AsFloat(rd(g.base, out + 4)), AsFloat(rd(g.base, out + 8))};
+    if (Distance2D(node, to) < 80.0f && std::fabs(node.z - to.z) > 12.0f) height = node.z;
+  }
+  g.Call(kTaskVehicleDriveToCoord, {bot.ped, bot.vehicle, F(to.x), F(to.y), F(height), F(arrives), F(1.0f), 0, middle ? kStraight : open.road ? kHurry & ~(kShortCuts | kSwitchedOff) : kHurry, F(middle ? 3.0f : 5.0f), F(middle ? 6.0f : 25.0f)});
+  bot.asked = bot.leg_end = to, bot.doing = Doing::kElsewhere, bot.tasked_at = now, open.asked = open.road, bend.set = arrives;
 }
 
 namespace {

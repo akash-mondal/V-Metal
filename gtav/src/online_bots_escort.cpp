@@ -519,6 +519,7 @@ bool GetAway(const Mission& m, uint32_t player, const Vec& from, float radius, u
   }
   // Walls all round, and the car finds no gate: an edge that is not far they reach on foot.
   if (!leaving.nearer_at || Distance2D(at, leaving.to) < leaving.least - 6.0f) leaving.least = Distance2D(at, leaving.to), leaving.nearer_at = std::max(now, 1u);
+  if (in && (LooksForWayOut(bot) || OnWayOut(bot)) && now - leaving.since < 240000) leaving.nearer_at = std::max(now, 1u);  // that one goes round, and is no nearer at first
   if (in && !leaving.walks && !Flies(g, in) && AtTheControls(g, bot, in) && !g.Call(kIsThisModelABoat, {g.Call(kGetEntityModel, {in})}) && radius - away < 450.0f && now - leaving.nearer_at > (in == g_you.vehicle ? 60000u : 40000u)) {
     REXLOG_INFO("[online] {} leaves the car, it finds no way out, {:.0f} m to go", bot.name, radius - away);
     leaving.walks = true, leaving.since = leaving.nearer_at = now, leaving.tries = 0, leaving.to = {};

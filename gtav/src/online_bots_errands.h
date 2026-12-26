@@ -84,6 +84,7 @@ uint32_t WantedAboard(const Mission& m, uint32_t v);      // the same for all te
 uint32_t JobVehicle(const Mission& m, uint32_t vehicle);  // its number in the job, kNone when it has none
 uint32_t JobVehicleWith(const Mission& m, uint32_t ped);  // the one somebody sits in, or that their truck pulls
 bool NearIsEnough(const Mission& m, uint32_t v);          // to be near it, not in it
+bool HuntsDriver(const Mission& m, uint32_t player, uint32_t vehicle, uint32_t now);  // true while they are at it
 bool AfterIt(const Mission& m, uint32_t v, int team);     // does a team have to take it or to bring it now?
 bool AllAboard(const Mission& m, uint32_t v, int team);
 uint32_t FreeSeats(const Game& g, uint32_t vehicle);      // beside the driver's
@@ -114,6 +115,7 @@ bool OverGround(const Game& g, const Vec& at);  // is a place up in the air?
 // money, gates. Called all the time once someone stands within 2.5 m (or within shooting distance of a lock: HandsReach says
 // how near). True when it is done and has been told; walks the last steps, plays the clips, takes as long as a person.
 float HandsReach(const Mission& m, uint32_t object_index);
+bool LockInSight(const Mission& m, uint32_t player, uint32_t object_index);  // one to shoot at, from where they stand
 bool HandsOn(const Mission& m, uint32_t player, uint32_t object_index, uint32_t object, uint32_t now);
 bool PlayersReader(const Mission& m, uint32_t player, uint32_t object_index);  // one of two card readers, and the player of their team stands at it
 void DropHands(const Mission& m, uint32_t player);  // given up, or fell
@@ -172,6 +174,7 @@ bool FetchesHook(const Mission& m, uint32_t player, uint32_t now);              
 bool LastIsTheirs(const Mission& m, int team);            // yours only looks after what they bring home
 bool CopsFirst(const Mission& m, int team, uint32_t who);  // the police have to be lost before this rule counts
 bool LosesCops(const Mission& m, uint32_t player, uint32_t vehicle, uint32_t now);  // at the wheel, with the player
+void ClimbsOut(const Game& g, uint32_t player, uint32_t in, uint32_t now);  // out of what stands, also when a door is blocked
 bool HelpsKill(const Mission& m, uint32_t player, uint32_t now);  // somebody who is no enemy
 bool FarTarget(const Mission& m, uint32_t player, const Vec& you, uint32_t now, Thing& out);  // while the player has another
 bool LandsBy(const Mission& m, uint32_t player, Vec& at);  // beside the player who has jumped
@@ -201,6 +204,8 @@ bool PlayerIdles(uint32_t now, uint32_t since = 60000);
 void ForgetWay(uint32_t player);
 bool PlayerStays(uint32_t now, uint32_t since);  // about where they are
 bool FightWithThem(const Game& g, Bot& bot, uint32_t now, float reach);
+bool ComesToThem(const Game& g, uint32_t player, uint32_t vehicle, uint32_t now);  // what they want is driven their way by somebody else: they wait for it
+bool AwaitsThem(const Game& g, uint32_t player, uint32_t now);                     // on foot, until it is there
 bool SomebodyHas(const Mission& m, const Thing& t, uint32_t but = 0);  // or is after it
 
 }  // namespace gtav::online::bots

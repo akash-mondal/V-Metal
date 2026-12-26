@@ -608,7 +608,12 @@ void Provoke(const Game& g, const Bot& bot, uint32_t ped) {
 
 // An order to shoot can jam: they aim for good at something in plain sight, and every new order goes on with the old one.
 bool Jammed(const Game& g, Bot& bot, uint32_t since, uint32_t now) {
-  if (!since || g.Call(kIsPedShooting, {bot.ped}) || g.Call(kIsPedReloading, {bot.ped})) bot.fired_at = now;
+  if (!since || g.Call(kIsPedShooting, {bot.ped})) {
+    bot.fired_at = now, bot.loads_since = 0;
+  } else if (g.Call(kIsPedReloading, {bot.ped})) {  // that counts for a while: who begins anew each time never has it loaded
+    if (!bot.loads_since) bot.loads_since = std::max(now, 1u);
+    if (now - bot.loads_since < 7000) bot.fired_at = now;
+  }
   if (now - std::max(bot.fired_at, since) < 9000) return false;
   REXLOG_INFO("[online] {} has aimed for long enough and begins again", bot.name);
   bot.fired_at = now;

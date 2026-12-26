@@ -734,6 +734,10 @@ bool Board(const Mission& m, uint32_t player, uint32_t vehicle, uint32_t seat, u
     bot.boarding_at = 0;
     if (Distance(g.Coords(bot.ped), g.Coords(vehicle)) > 25.0f) return false;
     if (seat != kNone && !g.Call(kIsVehicleSeatFree, {vehicle, seat})) seat = uint32_t(-2);
+    if (seat == kNone && behind_wheel && g.Dead(behind_wheel)) {  // nobody is put where the one who drove it still sits
+      const Vec out = g.Coords(vehicle) + Vec{0, 0, -4.0f};
+      g.Call(kSetEntityCoords, {behind_wheel, F(out.x), F(out.y), F(out.z), 0, 0, 0, 1});
+    }
     g.Call(kSetPedIntoVehicle, {bot.ped, vehicle, seat});  // no way to the door
     REXLOG_WARN("[online] {} HELPED into vehicle {:X}", bot.name, vehicle);
   }
@@ -753,6 +757,8 @@ Drop ThrowInto(const Mission& m, int team) {
   if (VehicleOfDrop(m, team)) drop.radius = std::max(drop.radius, 6.5f);
   return drop;
 }
+
+}  // namespace
 
 // Out of what stands. Something may be in front of the door: then on a little, or back, and once more.
 void ClimbsOut(const Game& g, uint32_t player, uint32_t in, uint32_t now) {
@@ -780,6 +786,8 @@ void ClimbsOut(const Game& g, uint32_t player, uint32_t in, uint32_t now) {
     t.moves_until = now + 2600, t.at = now - 5000;
   }
 }
+
+namespace {
 
 // A camera under the ceiling or high on a wall: no crate that stands on the floor. What they aim at is just before it.
 bool Hangs(const Vec& at, const Vec& there) { return there.z - at.z > 1.2f && there.z - at.z < 8.0f && Distance2D(at, there) < 40.0f; }
@@ -876,7 +884,24 @@ void Wreck(const Mission& m, uint32_t player, Errand& e, uint32_t thing, uint32_
     return GoTo(m, player, there, now);
   }
   const bool jammed = Jammed(g, bot, e.work_since, now);
-  if (e.work_since && now - bot.tasked_at < 3500) return;
+  // A rocket takes seconds to load: a new order in the middle of that, and it is never fired. What does not break for long
+  // although they stand right before it is blown up for them.
+  struct Vain {
+    uint32_t thing = 0, since = 0, made_at = 0, lasts = 3500;
+    int health = 0;
+  };
+  static std::array<Vain, kMaxPlayers> s_vain{};
+  Vain& vain = s_vain[player];
+  const int health = int(g.Call(kGetEntityHealth, {thing}));
+  if (vain.thing != thing || health < vain.health - 150) vain = {thing, now, 0, vain.lasts, health};
+  if (!e.work_since) vain.lasts = 3500;
+  if (e.work_since && now - vain.since > 30000 && now - vain.made_at > 4000 && away > 13.0f && Distance(g.Coords(PedOf(g, 0)), there) > 14.0f) {
+    constexpr uint32_t kAddOwnedExplosion = 0x82CB2820, kRocket = 4;
+    if (!vain.made_at) REXLOG_WARN("[online] {} HELPED: nothing they fire breaks it from {:.0f} m, it is blown up for them", bot.name, away);
+    vain.made_at = now;
+    g.Call(kAddOwnedExplosion, {bot.ped, F(there.x), F(there.y), F(there.z), kRocket, F(1.0f), 1, 0, F(0.6f)});
+  }
+  if (e.work_since && now - bot.tasked_at < vain.lasts) return;
   if (!e.work_since) e.work_since = now;
   if (jammed) g.Call(kClearPedTasksImmediately, {bot.ped});
   for (int seat = -1; e.thing.what == Class::kVehicle && seat < 3; seat++) Provoke(g, bot, g.Call(kGetPedInVehicleSeat, {thing, uint32_t(seat), 0}));
@@ -892,11 +917,12 @@ void Wreck(const Mission& m, uint32_t player, Errand& e, uint32_t thing, uint32_
     return;
   }
   if (rocket) g.Call(kGiveWeaponToPed, {bot.ped, kRockets, 10, 0, 1});
-  const uint32_t with = rocket ? kRockets : bot.weapon;
+  const uint32_t with = rocket ? kRockets : bot.weapon, lasts = rocket ? 10000 : 4500;
+  vain.lasts = lasts - 1000;
   g.Call(kSetCurrentPedWeapon, {bot.ped, with, 1});
-  if (foot || e.thing.what != Class::kObject) g.Call(kTaskShootAtEntity, {bot.ped, thing, 4500, kInBursts});
-  else if (hangs) g.Call(kTaskShootAtCoord, {bot.ped, F(there.x), F(there.y), F(there.z), 4500, kInBursts});
-  else g.Call(kTaskShootAtCoord, {bot.ped, F(middle.x), F(middle.y), F(middle.z), 4500, kInBursts});
+  if (foot || e.thing.what != Class::kObject) g.Call(kTaskShootAtEntity, {bot.ped, thing, lasts, kInBursts});
+  else if (hangs) g.Call(kTaskShootAtCoord, {bot.ped, F(there.x), F(there.y), F(there.z), lasts, kInBursts});
+  else g.Call(kTaskShootAtCoord, {bot.ped, F(middle.x), F(middle.y), F(middle.z), lasts, kInBursts});
   bot.tasked_at = now, bot.doing = Doing::kStopping;
 }
 
@@ -1044,6 +1070,7 @@ void VehicleErrand(const Mission& m, uint32_t player, Errand& e, uint32_t now) {
     if (!AirDestroy(m, player, vehicle, now)) Wreck(m, player, e, vehicle, now);
     return;
   }
+  if ((e.thing.kind == kGet || e.thing.kind == kDeliver) && ComesToThem(g, player, vehicle, now)) return;
   if (e.thing.kind == kPhotograph) {
     // Nearer when something is in between: it has to be in the picture.
     if (!OnFoot(m, player, at, now) || !Reach(m, player, at, g.Call(kHasEntityClearLosToEntity, {bot.ped, vehicle, 17}) ? 14.0f : 4.0f, now)) return;
@@ -1106,7 +1133,7 @@ void HandErrand(const Mission& m, uint32_t player, Errand& e, uint32_t object, u
     e.by_hand = false;
   }
   if (!e.by_hand) {
-    if (!OnFoot(m, player, at, now) || !Reach(m, player, at, reach, now)) return;
+    if (!LockInSight(m, player, o) && (!OnFoot(m, player, at, now) || !Reach(m, player, at, reach, now))) return;
     e.by_hand = true, bot.doing = Doing::kNothing;
   }
   if (!HandsOn(m, player, o, object, now)) return;
@@ -1250,6 +1277,83 @@ bool ThroughTheWindow(const Game& g, Bot& bot, uint32_t ped, const Vec& at, uint
 
 }  // namespace
 
+// At the wheel, and somebody of the other side drives off with what they want: after him, and beside him. To drive to where
+// he is means to brake for it, seventy metres behind him all the way.
+bool HuntsDriver(const Mission& m, uint32_t player, uint32_t vehicle, uint32_t now) {
+  constexpr uint32_t kGetEntityType = 0x82C9B4E8, kVehicle = 2;
+  struct Held {
+    uint32_t since = 0, seen_at = 0, until = 0;
+  };
+  static std::array<Held, kMaxPlayers> all;
+  const Game& g = m.g;
+  Bot& bot = g_match.bots[player - 1];
+  if (!g.Exists(vehicle) || g.Call(kGetEntityType, {vehicle}) != kVehicle || Flies(g, vehicle)) return false;
+  const uint32_t driver = g.Call(kGetPedInVehicleSeat, {vehicle, kNone}), own = g.Call(kGetVehiclePedIsIn, {bot.ped, 0});
+  if (!driver || g.Dead(driver) || PlayerBehind(g, driver) >= 0 || !Drives(g, driver)) return false;
+  if (!own || own == vehicle || !AtTheControls(g, bot, own) || !g.Call(kIsThisModelACar, {g.Call(kGetEntityModel, {own})})) return false;
+  const float away = Distance(g.Coords(vehicle), g.Coords(own));
+  if (away > 1500.0f) return false;
+  Held& h = all[player];  // up against something: the way they drive elsewhere gets them off it
+  if (now - h.seen_at > 3000 || AsFloat(g.Call(kGetEntitySpeed, {own})) > 2.0f) h.since = now;
+  h.seen_at = now;
+  if (now - h.since > 5000) h.until = now + 12000, h.since = now;
+  if (int32_t(h.until - now) > 0) return false;
+  if (away < 75.0f) Provoke(g, bot, driver);
+  HuntByCar(g, player, driver, away, now);
+  return true;
+}
+
+// ---- an ambush ----------------------------------------------------------------------------------
+
+namespace {
+struct Way {
+  uint32_t vehicle = 0, since = 0, measured_at = 0, on_foot = 0;
+  Vec was;
+  bool comes = false;
+};
+std::array<Way, kMaxPlayers> g_ways;
+}  // namespace
+
+// Somebody drives what they want straight towards them: they let it come instead of meeting it, and all that goes with it,
+// in the open road. True while it is on its way.
+bool ComesToThem(const Game& g, uint32_t player, uint32_t vehicle, uint32_t now) {
+  constexpr float kNear = 75.0f, kFar = 1200.0f;
+  constexpr uint32_t kLongest = 90000, kEvery = 3000, kGetEntityType = 0x82C9B4E8, kVehicle = 2;
+  Way& w = g_ways[player];
+  Bot& bot = g_match.bots[player - 1];
+  if (!g.Exists(vehicle) || g.Call(kGetEntityType, {vehicle}) != kVehicle) return w.on_foot = 0, false;
+  const Vec at = g.Coords(vehicle), here = g.Coords(bot.ped);
+  const uint32_t driver = g.Call(kGetPedInVehicleSeat, {vehicle, kNone}), in = g.Call(kGetVehiclePedIsIn, {bot.ped, 0});
+  const float away = Distance(at, here);
+  if (!driver || g.Dead(driver) || PlayerBehind(g, driver) >= 0 || Flies(g, vehicle) || (in && Flies(g, in)) || away < kNear || away > kFar) return w.comes = false, w.on_foot = 0, false;
+  if (w.vehicle != vehicle || now - w.measured_at > 3 * kEvery) w = {vehicle, now, now, 0, at, false};
+  if (now - w.since > kLongest) return w.on_foot = 0, false;
+  if (now - w.measured_at >= kEvery) {
+    const bool comes = away < Distance(w.was, here) - 6.0f;  // by its own wheels, not theirs
+    if (comes && !w.comes) REXLOG_INFO("[online] {} waits for vehicle {:X}, which comes their way, {:.0f} m", bot.name, vehicle, away);
+    w.comes = comes, w.measured_at = now, w.was = at;
+  }
+  if (!w.comes) return w.on_foot = 0, false;
+  // Out of the car they came in before it is there, so that they stand behind something.
+  if (in && away < (g.Call(kIsPedInVehicle, {PedOf(g, 0), in, 0}) ? 170.0f : 350.0f) && AsFloat(g.Call(kGetEntitySpeed, {in})) < 2.0f) {
+    w.on_foot = std::max(now, 1u);
+    if (bot.doing != Doing::kStopping || now - bot.tasked_at > 5000) g.Call(kTaskLeaveVehicle, {bot.ped, in, 0}), bot.doing = Doing::kStopping, bot.tasked_at = now;
+  } else if (in && AtTheControls(g, bot, in)) {
+    if (bot.vehicle != in) bot.vehicle = in, bot.vehicle_model = g.Call(kGetEntityModel, {in});
+    Halt(g, bot, now);
+  } else if (!in) {
+    w.on_foot = std::max(now, 1u);
+    FightWithThem(g, bot, now, 110.0f);
+  }
+  return true;
+}
+
+// The same for one who has got out for it: not back into the car because the player still sits there.
+bool AwaitsThem(const Game& g, uint32_t player, uint32_t now) {
+  const Way& w = g_ways[player];
+  return w.on_foot && now - w.on_foot < 20000 && ComesToThem(g, player, w.vehicle, now);
+}
+
 // After somebody who has to be stopped, however far he is and whatever he sits in.
 void TakeOut(const Mission& m, uint32_t player, uint32_t ped, uint32_t now) {
   const Game& g = m.g;
@@ -1263,6 +1367,23 @@ void TakeOut(const Mission& m, uint32_t player, uint32_t ped, uint32_t now) {
     const bool from_car = away < 1500 && theirs && !Flies(g, theirs) && in && AtTheControls(g, bot, in) && g.Call(kIsThisModelACar, {g.Call(kGetEntityModel, {in})}) && (away < 260 || Drives(g, ped));
     if (from_car) return HuntByCar(g, player, ped, away, now);
     if (!Reach(m, player, at, 60, now)) return;
+  }
+  // Beside a driver who has stopped, and they are after somebody on foot over there: out, not a whole gunfight from the seat.
+  struct Sat {
+    uint32_t vehicle = 0, stands = 0, asked = 0;
+  };
+  static std::array<Sat, kMaxPlayers> sats;
+  if (const uint32_t in = g.Call(kGetVehiclePedIsIn, {bot.ped, 0}); in && !AtTheControls(g, bot, in) && !Flies(g, in) && !g.Call(kIsThisModelABoat, {g.Call(kGetEntityModel, {in})}) && !g.Call(kGetVehiclePedIsIn, {ped, 0})) {
+    Sat& s = sats[player];
+    if (s.vehicle != in || now - s.asked > 3000 || AsFloat(g.Call(kGetEntitySpeed, {in})) > 1.5f) s.vehicle = in, s.stands = now;
+    s.asked = now;
+    if (now - s.stands > 7000) {
+      if (bot.doing != Doing::kStopping || now - bot.tasked_at > 5000) {
+        REXLOG_INFO("[online] {} gets out to fight, {:.0f} m from the one they are after", bot.name, Distance(at, g.Coords(bot.ped)));
+        g.Call(kTaskLeaveVehicle, {bot.ped, in, 0}), bot.doing = Doing::kStopping, bot.tasked_at = now;
+      }
+      return;
+    }
   }
   if (ThroughTheWindow(g, bot, ped, at, now)) return;
   if (const uint32_t in = g.Call(kGetVehiclePedIsIn, {bot.ped, 0}); in && AtTheControls(g, bot, in) && !Flies(g, in) && !g.Call(kGetVehiclePedIsIn, {ped, 0}) && AsFloat(g.Call(kGetEntitySpeed, {in})) < 2.0f && Distance(at, g.Coords(bot.ped)) < 40.0f) {
@@ -1678,7 +1799,11 @@ bool RunErrand(const Mission& m, uint32_t player, const Vec& you, uint32_t now) 
     StartErrand(m, player, next, now);
   }
   if (e.thing.what == Class::kPlace && here.in == e.thing.which && AllOfThem(m, team, e.thing)) e.since = now;  // there, and the others are not
-  if (now - e.since > e.most) {
+  const auto drives_on = [&] {  // it is far, and they are on their way
+    const uint32_t in = now - e.since < 3 * e.most ? g.Call(kGetVehiclePedIsIn, {bot.ped, 0}) : 0;
+    return in && AsFloat(g.Call(kGetEntitySpeed, {in})) > 5.0f;
+  };
+  if (now - e.since > e.most && !drives_on()) {
     REXLOG_INFO("[online] {} gives up {} {} for now, {:.0f} m from it", bot.name, int(e.thing.what), e.thing.which, Distance(g.Coords(bot.ped), e.thing.at));
     DropErrand(m, player);
     return false;

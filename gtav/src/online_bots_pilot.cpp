@@ -56,6 +56,11 @@ struct Pilot {
   uint32_t over_since = 0;  // a helicopter over the place it comes down on
   uint32_t rounds = 0;      // how often it has gone round again
   bool guided = false;      // the last stretch by hand (GuidesDown)
+  bool parks = false, parks_in_vain = false;  // from the runway to the very place, into a hangar: see ParksAt
+  float parks_within = 0;
+  int parks_tries = 0, parks_legs = 0;
+  bool leg = false;  // only a part of the way: the ground round the place is not there yet
+  uint32_t parks_since = 0;
   float pitch = 0, roll = 0;
 };
 std::array<Pilot, kMaxPlayers> g_pilots;
@@ -161,6 +166,7 @@ struct Clearing {
   Vec to, stood;
 };
 std::array<Clearing, kMaxPlayers> g_clearings;
+std::array<uint32_t, kMaxPlayers> g_cushioned{};
 
 // Whether a plane fits through there: nothing stands or is parked between its wing tips.
 bool ApronFree(const Game& g, uint32_t plane, const Vec& a, const Vec& b, float half) {
@@ -217,12 +223,12 @@ void ShovesWrecks(const Mission& m, const Pilot& p, const Vec& at) {
 // air, or for the next one who gets in.
 void Cushion(const Game& g, uint32_t player, uint32_t vehicle) {
   constexpr uint32_t kSetEntityProofs = 0x82C9C1A8;
-  static std::array<uint32_t, kMaxPlayers> cushioned{};
-  uint32_t& c = cushioned[player];
+  uint32_t& c = g_cushioned[player];
   if (c == vehicle) return;
   if (c && g.Exists(c)) g.Call(kSetEntityProofs, {c, 0, 0, 0, 0, 0, 0, 0, 0});
   c = vehicle;
-  if (c) g.Call(kSetEntityProofs, {c, 0, 0, 0, 1, 0, 0, 0, 0});
+  if (c) g.Call(kSetEntityProofs, {c, 0, 1, 1, 1, 0, 0, 0, 0});  // nor what a wing tip knocks over: fuel stands about there
+  SparesAgain();
 }
 
 // Out of a hangar and between trucks and other planes: the corners to roll by, the next one last, and none when there is no
@@ -360,11 +366,33 @@ void Taxi(const Mission& m, uint32_t player, Pilot& p, const Vec& at, float seco
     SetSpeed(g, p.vehicle, p.speed);
     return;
   }
-  if (p.back_until) p.back_until = 0, p.speed = 0, p.sought_at = 0;
+  if (p.back_until) {
+    p.back_until = 0, p.speed = 0, p.sought_at = 0;
+    if (p.parks) {  // another way from here
+      p.step = Pilot::kStands, p.parks = false, p.corners.clear();
+      SetSpeed(g, p.vehicle, 0.0f);
+      return;
+    }
+  }
   if (p.sought_at && now - p.moved_at > 5000 && now - p.sought_at > 5000 && !p.in_place) p.back_until = now + 3500;  // up against something
   if (!p.sought_at) SeekWay(m, player, p, at, std::max(now, 1u));
   while (!p.corners.empty() && Distance2D(at, p.corners.back()) < 3.5f) p.corners.pop_back();
-  p.in_place |= left < 7.0f && p.corners.empty();
+  if (p.parks) {
+    if (p.leg && p.corners.empty()) {
+      p.step = Pilot::kStands, p.parks = p.leg = false, p.speed = std::min(p.speed, 3.0f);
+      SetSpeed(g, p.vehicle, p.speed);
+      return;
+    }
+    const bool home = std::min(left, Distance2D(g.Coords(bot.ped), p.start)) < p.parks_within;
+    if (home || now - p.moved_at > 25000 || now - p.parks_since > 180000) {
+      p.step = Pilot::kStands, p.asked_at = 0, p.parks = false, p.parks_in_vain = !home, p.speed = 0;
+      SetSpeed(g, p.vehicle, 0.0f);
+      if (home) REXLOG_INFO("[online] {} has parked at {:.0f} {:.0f}", bot.name, at.x, at.y);
+      else REXLOG_WARN("[online] {} HELPED: does not get on over the apron at {:.0f} {:.0f}, and it counts from there, {:.0f} m from the place", bot.name, at.x, at.y, left);
+      return;
+    }
+  }
+  p.in_place |= !p.parks && left < 7.0f && p.corners.empty();
   const float off = Turned(p.heading, HeadingOf(p.in_place ? p.start_way : !p.corners.empty() ? p.corners.back() - at : p.start - at));
   const float want = std::fabs(off) > 60 ? 1.5f : std::fabs(off) > 20 || InTheWay(g, p.vehicle) ? 3.0f : std::clamp(0.3f * left, 3.0f, 8.0f);
   p.speed = Towards(p.speed, want, 4.0f * seconds);
@@ -754,6 +782,51 @@ bool FlyTo(const Mission& m, uint32_t player, const Vec& goal, float radius, boo
   p.asked_at += 6000;
   return false;
 }
+
+// Landed beside the place where the plane is to go: over the apron and into the hangar, as the job has it. True when it
+// stands there.
+bool ParksAt(const Mission& m, uint32_t player, const Vec& place, float radius, uint32_t now) {
+  const Game& g = m.g;
+  Bot& bot = g_match.bots[player - 1];
+  Pilot& p = g_pilots[player];
+  const Vec at = g.Coords(bot.vehicle);
+  const float left = Distance2D(at, place), within = std::max(4.0f, 0.6f * radius);
+  if (p.vehicle != bot.vehicle || p.step != Pilot::kStands || p.parks_in_vain || left < std::max(within, radius) || left > 900.0f || std::fabs(at.z - place.z) > 9.0f) return true;
+  constexpr uint32_t kGetModelDimensions = 0x82C88388;
+  const uint32_t low = g.Scratch(), high = low + 16;
+  g.Call(kGetModelDimensions, {bot.vehicle_model, low, high});
+  const float half = std::clamp(std::max(-AsFloat(rd(g.base, low)), AsFloat(rd(g.base, high))) + 1.2f, 3.0f, 24.0f);
+  std::vector<Vec> corners;
+  // The game has the ground only round about them: nearer first, straight at it or round what stands there, and then look.
+  const bool known = left < 170.0f && g.Call(kGetGroundZ, {F(place.x), F(place.y), F(place.z + 3.0f), g.Scratch()});
+  int found = known ? WayOverApron(g, bot, place, half, now, corners) : -1;
+  if (!found) return false;
+  p.leg = false;
+  if (found < 0 && left > 55.0f && p.parks_legs < 8) {
+    const Vec way = (place - at) * (1.0f / left);
+    for (const float far : {std::min(left - 45.0f, 100.0f), std::min(left - 45.0f, 60.0f), 35.0f}) {
+      const Vec to = Vec{at.x + way.x * far, at.y + way.y * far, at.z};
+      if (ApronFree(g, bot.vehicle, at, to, half)) corners = {to};
+      else corners = ApronWay(g, bot.vehicle, at, to, AsFloat(g.Call(kGetEntityHeading, {bot.vehicle})), half);
+      if (!corners.empty()) break;
+    }
+    if (!corners.empty()) p.leg = true, p.parks_legs++, p.parks_tries--, found = 1;
+    if (p.leg) REXLOG_INFO("[online] {} rolls {:.0f} m nearer first, to {:.0f} {:.0f}", bot.name, Distance2D(at, corners.front()), corners.front().x, corners.front().y);
+  }
+  if (found < 0 || ++p.parks_tries > 4) {
+    p.parks_in_vain = true, p.parks_legs = p.parks_tries = 0;
+    REXLOG_WARN("[online] {} HELPED: no way over the apron from {:.0f} {:.0f}, and it counts from there, {:.0f} m from the place", bot.name, at.x, at.y, left);
+    return true;
+  }
+  p.step = Pilot::kTaxies, p.parks = true, p.parks_within = within, p.parks_since = now, p.start = place, p.start_way = (place - at) * (1.0f / left);
+  p.speed = 0, p.heading = AsFloat(g.Call(kGetEntityHeading, {bot.vehicle})), p.was = at, p.moved_at = now, p.in_place = false, p.corners = std::move(corners), p.back_until = 0, p.sought_at = std::max(now, 1u);
+  g.Call(kSetVehicleEngineOn, {bot.vehicle, 1, 1});
+  g.Call(kClearPedTasks, {bot.ped});
+  REXLOG_INFO("[online] {} rolls on to the place, {:.0f} m, from {:.0f} {:.0f}", bot.name, left, at.x, at.y);
+  return false;
+}
+
+bool Cushioned(uint32_t vehicle) { return vehicle && std::find(g_cushioned.begin(), g_cushioned.end(), vehicle) != g_cushioned.end(); }
 
 // Down on the nearest runway, and what they came for is somewhere else.
 bool WaitsFarOff(uint32_t player) { return g_pilots[player].step == Pilot::kStands && g_pilots[player].far_off; }

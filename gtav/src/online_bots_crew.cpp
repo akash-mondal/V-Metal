@@ -1199,8 +1199,8 @@ bool IntoYard(const Game& g, const Bot& bot, uint32_t truck, const Vec& place) {
   Vec at = place;
   if (g.Call(kGetGroundZ, {F(at.x), F(at.y), F(at.z + 3.0f), g.Scratch()})) at.z = AsFloat(rd(g.base, g.Scratch()));
   const float was = AsFloat(g.Call(kGetEntityHeading, {truck}));
-  for (int i = 0; i < 12; i++) {
-    const float heading = was + 30.0f * float(i % 2 ? (i + 1) / 2 : -i / 2);
+  for (int i = 0; i < 24; i++) {
+    const float heading = was + 15.0f * float(i % 2 ? (i + 1) / 2 : -i / 2);
     if (!RoomFor(g, truck, at, heading, trailer ? 15.0f : 5.0f)) continue;
     if (trailer) {
       Couple(g, truck, trailer, at, heading);
@@ -1214,6 +1214,97 @@ bool IntoYard(const Game& g, const Bot& bot, uint32_t truck, const Vec& place) {
   return false;
 }
 
+// Room for a car straight from one point to the next, on the ground.
+bool Straight(const Game& g, uint32_t vehicle, const Vec& from, const Vec& to) {
+  constexpr uint32_t kMapAndThings = 1 | 16;
+  const Vec way = to - from, aside = Vec{way.y, -way.x, 0} * (1.05f / std::max(0.5f, Distance2D(from, to))), up{0, 0, 0.9f};
+  for (const float edge : {0.0f, -1.0f, 1.0f})
+    if (!LineFree(g, from + aside * edge + up, to + aside * edge + up, vehicle, 7, kMapAndThings)) return false;
+  const Vec on = from + way * 0.5f;
+  return g.Call(kGetGroundZ, {F(on.x), F(on.y), F(on.z + 2.5f), g.Scratch()}) && std::fabs(AsFloat(rd(g.base, g.Scratch())) - on.z) < 1.8f;
+}
+
+// The lane into a yard: the map has it among its roads, though nobody drives there, and the drivers of the game do not take
+// it to its end. From its mouth to the place; empty when there is none.
+std::vector<Vec> LaneTo(const Game& g, uint32_t vehicle, const Vec& at, const Vec& place) {
+  constexpr uint32_t kGetNthClosestNode = 0x82CE4C78, kMost = 70;
+  constexpr float kWide = 95.0f, kApart = 16.0f;
+  struct Point {
+    Vec at;
+    float cost = 1e9f;
+    int next = -1;
+    bool done = false;
+  };
+  std::vector<Point> points{{place, 0.0f}};
+  const uint32_t out = g.Scratch();
+  for (uint32_t nth = 1; nth <= kMost; nth++) {
+    if (!g.Call(kGetNthClosestNode, {F(place.x), F(place.y), F(place.z), nth, out, out + 12, out + 16, 1, F(3.0f), 0})) break;
+    const Vec node{AsFloat(rd(g.base, out)), AsFloat(rd(g.base, out + 4)), AsFloat(rd(g.base, out + 8))};
+    if (Distance2D(node, place) > kWide) break;
+    if (std::fabs(node.z - place.z) < 5.0f) points.push_back({node});
+  }
+  int best = -1;
+  float least = 1e9f;
+  for (;;) {
+    int now = -1;
+    for (int i = 0; i < int(points.size()); i++)
+      if (!points[i].done && points[i].cost < 1e8f && (now < 0 || points[i].cost < points[now].cost)) now = i;
+    if (now < 0 || points[now].cost > least) break;
+    points[now].done = true;
+    if (const float all = points[now].cost + 1.3f * Distance2D(at, points[now].at) + (now && Straight(g, vehicle, at, points[now].at) ? 0.0f : 25.0f); now && all < least) least = all, best = now;
+    for (Point& p : points) {
+      const float apart = Distance2D(p.at, points[now].at);
+      if (!p.done && apart < kApart && points[now].cost + apart < p.cost && Straight(g, vehicle, p.at, points[now].at)) p.cost = points[now].cost + apart, p.next = now;
+    }
+  }
+  std::vector<Vec> lane;
+  if (least < 3.0f * Distance2D(at, place) + 60.0f)
+    for (int i = best; i >= 0; i = points[i].next) lane.push_back(points[i].at);
+  return lane;
+}
+
+// Along a line and not just to its end: a truck that comes to a door at an angle hangs on the post. False when it is no good.
+bool AlongLine(const Game& g, Bot& bot, const Vec& from, const Vec& to, uint32_t now) {
+  constexpr uint32_t kStraight = 1u << 24 | 4 | 16 | 32, kBack = 28;
+  struct Line {
+    Vec to;
+    float least = 1e9f;
+    uint32_t seen_at = 0, nearer_at = 0, back_until = 0;
+    int tries = 0;
+    Vec aim;
+  };
+  static std::array<Line, kMaxPlayers> lines;
+  Line& l = lines[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  if (Distance2D(l.to, to) > 1.0f || now - l.seen_at > 5000) l = {to}, l.nearer_at = now;
+  l.seen_at = now;
+  const Vec at = g.Coords(bot.vehicle);
+  const float length = std::max(1.0f, Distance2D(from, to));
+  const Vec on = Vec{to.x - from.x, to.y - from.y, 0} * (1.0f / length);
+  const float along = (at.x - from.x) * on.x + (at.y - from.y) * on.y, left = length - along;
+  if (left < l.least - 0.5f) l.least = left, l.nearer_at = now;
+  if (l.back_until) {
+    if (int32_t(now - l.back_until) < 0) return true;
+    l.back_until = 0, l.least = left, l.nearer_at = now, bot.doing = Doing::kNothing;
+  }
+  if (now - l.nearer_at > 5000) {
+    if (++l.tries > 5) return false;
+    g.Call(kTaskVehicleTempAction, {bot.ped, bot.vehicle, kBack, 2600});
+    l.back_until = now + 2600, bot.doing = Doing::kGoing, bot.tasked_at = now;
+    return true;
+  }
+  // The game's driver stands as soon as his nose is there, and the job asks for the middle: that much farther.
+  const uint32_t out = g.Scratch();
+  g.Call(0x82C88388 /* GET_MODEL_DIMENSIONS */, {bot.vehicle_model, out, out + 16});
+  const float nose = std::clamp(AsFloat(rd(g.base, out + 20)), 1.0f, 8.0f);
+  Vec aim = from + on * std::clamp(along + 7.5f + nose, 0.0f, length + nose);
+  aim.z = from.z + (to.z - from.z) * std::clamp((along + 7.5f) / length, 0.0f, 1.0f);
+  if (bot.doing == Doing::kGoing && Distance2D(aim, l.aim) < 3.0f && now - bot.tasked_at < 3000) return true;
+  l.aim = aim;
+  g.Call(kTaskVehicleDriveToCoord, {bot.ped, bot.vehicle, F(aim.x), F(aim.y), F(aim.z), F(left > 14.0f ? 4.5f : 3.2f), F(1.0f), 0, kStraight, F(0.8f), F(0.8f)});
+  bot.doing = Doing::kGoing, bot.tasked_at = now;
+  return true;
+}
+
 // They stand before the place and a wall is in between: the roads round about are looked at for one from which the way in
 // is free, and that is where they drive in, as somebody would who has seen the wall. True while they are at it.
 bool OtherSide(const Game& g, Bot& bot, uint32_t player, uint32_t vehicle, const Vec& place, uint32_t now) {
@@ -1225,6 +1316,12 @@ bool OtherSide(const Game& g, Bot& bot, uint32_t player, uint32_t vehicle, const
     std::vector<Vec> open;
     size_t next = 0;
     bool looked = false, in = false;
+    std::vector<Vec> lane;  // first of all by the lane that leads there, from its mouth
+    size_t point = 0, aim = 0;
+    int feels = 0, felt = 0;  // before all that, over the ground: 1 looks for the opening and drives there, 2 in by it
+    Vec opening, seen;        // seen: one that has been found and not been reached
+    int rounds = 0;           // how often all of it has been tried
+    uint32_t over_at = 0;     // since when there is nothing left to try
   };
   static std::array<Side, kMaxPlayers> sides;
   Side& s = sides[player];
@@ -1253,11 +1350,78 @@ bool OtherSide(const Game& g, Bot& bot, uint32_t player, uint32_t vehicle, const
         if (free) s.open.push_back(road);
       }
     std::sort(s.open.begin(), s.open.end(), [&](const Vec& a, const Vec& b) { return Distance2D(a, place) + 0.5f * Distance2D(a, at) < Distance2D(b, place) + 0.5f * Distance2D(b, at); });
-    REXLOG_INFO("[online] {} stands {:.0f} m before the place, at {:.0f} {:.0f}: {} ways in from other sides", bot.name, left, at.x, at.y, s.open.size());
+    s.lane = LaneTo(g, vehicle, at, place);
+    REXLOG_INFO("[online] {} stands {:.0f} m before the place, at {:.0f} {:.0f}: {} ways in from other sides, a lane of {} points from {:.0f} {:.0f}", bot.name, left, at.x, at.y, s.open.size(), s.lane.size(), s.lane.empty() ? 0.0f : s.lane[0].x,
+                s.lane.empty() ? 0.0f : s.lane[0].y);
     s.went_at = s.moved_at = now;
-    if (!s.open.empty()) bot.doing = Doing::kNothing;
+    if (!s.open.empty() || !s.lane.empty()) bot.doing = Doing::kNothing;
+    s.feels = 1, s.felt = 1;
+    LookForWayIn(g, bot, place, now);
+    return true;
   }
-  if (s.next >= std::min<size_t>(s.open.size(), 3)) return false;
+  if (s.feels) {
+    s.went_at = s.moved_at = now;
+    if (s.feels == 1) {
+      if (WayOut(g, bot, place, now)) return true;
+      if (CameIn(bot, s.opening)) {
+        s.feels = 2;
+        REXLOG_INFO("[online] {} drives in from {:.0f} {:.0f}, {:.0f} m to the place", bot.name, s.opening.x, s.opening.y, Distance2D(s.opening, place));
+      } else if (SawWayIn(bot, s.seen); LostWayIn(bot) && s.felt++ < 3) {
+        LookForWayIn(g, bot, place, now);
+        return true;
+      } else {
+        s.feels = 0;
+      }
+    }
+    if (s.feels == 2) {
+      if (AlongLine(g, bot, s.opening, place, now)) return true;
+      REXLOG_INFO("[online] {} does not get in there, at {:.0f} {:.0f}", bot.name, at.x, at.y);
+      s.feels = s.felt++ < 3 ? 1 : 0;
+      if (s.feels) return LookForWayIn(g, bot, place, now), true;
+    }
+    bot.doing = Doing::kNothing;
+  }
+  if (!s.lane.empty()) {
+    if (!s.in && Distance2D(at, s.lane[0]) < 7.0f) s.in = true, s.went_at = now, s.point = 0, bot.doing = Doing::kNothing;
+    if (now - s.moved_at > 14000 || now - s.went_at > (s.in ? 60000u : 40000u)) {
+      REXLOG_INFO("[online] {} does not get on in the lane, at {:.0f} {:.0f}, point {} of {}", bot.name, at.x, at.y, s.in ? s.point : 0, s.lane.size());
+      s.lane.clear(), s.in = false, s.went_at = s.moved_at = now, bot.doing = Doing::kNothing;
+      return true;
+    }
+    if (s.in) {
+      for (size_t i = s.point; i < s.lane.size(); i++)
+        if (Distance2D(at, s.lane[i]) < 3.5f) s.point = i + 1;
+      size_t aim = std::min(s.point, s.lane.size() - 1);
+      for (size_t i = aim + 1; i < std::min(s.lane.size(), aim + 4); i++)
+        if (Straight(g, vehicle, at, s.lane[i])) aim = i;
+      if (aim != s.aim) s.aim = aim, bot.doing = Doing::kNothing;
+      Creep(g, bot, s.lane[aim], now);
+    } else if (bot.doing != Doing::kElsewhere || Distance2D(bot.asked, s.lane[0]) > 3.0f || now - bot.tasked_at > 15000) {
+      const Vec& mouth = s.lane[0];
+      g.Call(kTaskVehicleDriveToCoord, {bot.ped, bot.vehicle, F(mouth.x), F(mouth.y), F(mouth.z), F(9.0f), F(1.0f), 0, kByRoad, F(4.0f), F(8.0f)});
+      bot.asked = bot.leg_end = mouth, bot.doing = Doing::kElsewhere, bot.tasked_at = now;
+    }
+    return true;
+  }
+  if (s.next >= std::min<size_t>(s.open.size(), 3)) {
+    // Nothing has come of any of it, and there they stand: once more from the start, and after that from before the opening.
+    if (!s.over_at) s.over_at = std::max(now, 1u);
+    if (now - s.over_at < 15000 || (now - s.moved_at < 15000 && now - s.over_at < 45000)) return false;
+    const int rounds = s.rounds + 1;
+    const Vec seen = s.seen;
+    s = {}, s.place = place, s.was = at, s.moved_at = s.called_at = s.came_at = now, s.rounds = rounds, s.seen = seen;
+    bot.doing = Doing::kNothing;
+    if (rounds < 2 || Distance2D(seen, place) > 60.0f || TrailerOf(g, vehicle)) return false;
+    const Vec way = place - seen;
+    const float far = std::max(1.0f, Distance2D(place, seen));
+    const Vec before = seen - way * (3.0f / far);
+    g.Call(kSetEntityCoords, {vehicle, F(before.x), F(before.y), F(seen.z + 0.8f), 1, 0, 0, 1});
+    g.Call(kSetEntityHeading, {vehicle, F(std::atan2(-way.x, way.y) * 57.29578f)});
+    g.Call(kSetVehicleOnGroundProperly, {vehicle});
+    REXLOG_WARN("[online] {} HELPED: does not find in, and is put before the opening at {:.0f} {:.0f}", bot.name, seen.x, seen.y);
+    s.looked = true, s.feels = 2, s.felt = 1, s.opening = seen, s.went_at = now;
+    return true;
+  }
   const Vec& from = s.open[s.next];
   if (!s.in && Distance2D(at, from) < 7.0f) {
     s.in = true, s.went_at = now, bot.doing = Doing::kNothing;
@@ -1284,7 +1448,8 @@ void Bring(const Mission& m, uint32_t player, uint32_t v, int team, Wheel& w, ui
   const Vec here = g.Coords(w.vehicle);
   // On the street above the yard they are not there yet.
   const float over = by_the_way || Flies(g, w.vehicle) ? 0.0f : std::fabs(here.z - drop.at.z);
-  const float left = std::max(Distance2D(here, drop.at), over > 7.0f ? 2.0f * over : 0.0f);
+  // The job asks where the driver sits: in a barn the nose of a truck is at the back wall before its middle is at the place.
+  const float left = std::max(std::min(Distance2D(here, drop.at), Distance2D(g.Coords(bot.ped), drop.at)), over > 7.0f ? 2.0f * over : 0.0f);
   m.Slot(player, Mission::kVehiclesHeld, 1), m.Slot(player, 60, v);
   if (const uint32_t cargobob = CargobobOf(m, team)) {
     if (!HookUp(m, player, w, cargobob, now)) return;
@@ -1292,13 +1457,14 @@ void Bring(const Mission& m, uint32_t player, uint32_t v, int team, Wheel& w, ui
     const bool up = by_the_way || OverGround(g, drop.at);
     bot.post = drop.at, bot.posted = true;
     if (!FlyTo(m, player, drop.at, drop.radius * 0.8f, !up, now)) return;
+    if (!up && g.Call(kIsThisModelAPlane, {bot.vehicle_model}) && !ParksAt(m, player, drop.at, drop.radius, now)) return;
     if (up && drop.at.z > 100 && std::fabs(here.z - drop.at.z) > std::max(60.0f, drop.radius)) return;
   } else if (by_the_way) {
     constexpr uint32_t kGetPlayerWantedLevel = 0x82CE8C10;
     if (g.Call(kGetPlayerWantedLevel, {0})) bot.hurries_until = now + 3000;  // away from them
     if (left > drop.radius * 0.3f) Steer(m, player, drop.at, now);
     if (left > drop.radius * 0.92f) return;
-  } else if (left > std::clamp(drop.radius * 0.8f, 2.0f, 40.0f)) {
+  } else if (left > std::clamp(drop.radius < 8.0f ? drop.radius - 0.5f : drop.radius * 0.8f, 2.0f, 40.0f)) {
     const bool boat = g.Call(kIsThisModelABoat, {bot.vehicle_model}) != 0;
     if (left > 75.0f) w.yard_since = 0;
     else if (!w.yard_since) w.yard_since = std::max(now, 1u);
@@ -1460,7 +1626,7 @@ void AtTheWheel(const Mission& m, uint32_t player, uint32_t v, Wheel& w, uint32_
     if (flies || now - w.nearest_at < 40000) return void(GetAway(m, player, from, radius, now));
     if (g_parked.vehicle != vehicle) REXLOG_INFO("[online] {} does not get out of there with the car, on foot then", bot.name);
     g_parked = {vehicle, here, from};
-    if (Halt(g, bot, now)) GetOut(g, bot);
+    if (Halt(g, bot, now)) ClimbsOut(g, player, vehicle, now);
     return;
   }
   if (flies) {
@@ -1482,8 +1648,10 @@ void AtTheWheel(const Mission& m, uint32_t player, uint32_t v, Wheel& w, uint32_
     FlyTo(m, player, bot.post, 60.0f, false, now);  // stays in the air there
     return;
   }
+  if (goal && goal.entity && goal.kind != kDestroy && !stands_by && ComesToThem(g, player, goal.entity, now)) return;
+  if (goal && goal.entity && !stands_by && HuntsDriver(m, player, goal.entity, now)) return;
   if (goal && (goal.kind != kDeliver || InHands(m, yours)) && !stands_by && ParksHere(m, player, w, here, goal, now)) {
-    if (Halt(g, bot, now)) GetOut(g, bot);
+    if (Halt(g, bot, now)) ClimbsOut(g, player, vehicle, now);
     return;
   }
   if (goal) {
@@ -1502,7 +1670,11 @@ void AtTheWheel(const Mission& m, uint32_t player, uint32_t v, Wheel& w, uint32_
     }
     if (left <= near || left > 16.0f) w.creeps_since = 0;
     else if (!w.creeps_since) w.creeps_since = now;
-    if (left > near && (left > 16.0f || now - w.creeps_since < (goal.kind == kDeliver ? 600000u : 20000u))) return left > 12.0f ? Steer(m, player, goal.at, now) : Creep(g, bot, goal.at, now);
+    if (left > near && (left > 16.0f || now - w.creeps_since < (goal.kind == kDeliver ? 600000u : 20000u))) {
+      // In a boat, and it is far up on land: ashore below the nearest road, not all round the coast.
+      if (left > 230.0f && goal.at.z - here.z > 5.0f && g.Call(kIsThisModelABoat, {bot.vehicle_model}) && FromTheWater(m, player, goal.at, now)) return;
+      return left > 12.0f ? Steer(m, player, goal.at, now) : Creep(g, bot, goal.at, now);
+    }
   }
   Halt(g, bot, now);
 }

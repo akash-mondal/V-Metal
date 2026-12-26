@@ -393,7 +393,7 @@ struct Bot {
   Doing doing = Doing::kNothing;
   Vec was_at;               // when last told to go on, to see who is stuck
   Vec fought_at;            // where they fight from, since when, and until when they go nearer
-  uint32_t fought_since = 0, push_until = 0, hits_at = 0, fired_at = 0, storm_until = 0, steady_until = 0;
+  uint32_t fought_since = 0, push_until = 0, hits_at = 0, fired_at = 0, loads_since = 0, storm_until = 0, steady_until = 0;
   uint32_t no_way_at = 0;   // when the game last found no whole way on foot, and to where
   Vec no_way_to;
   int prey_health = 0;  // of whom they fight, and since when nobody has hurt that one
@@ -550,12 +550,23 @@ bool ThroughVaultDoor(const Game& g, uint32_t player, const Vec* to, uint32_t no
 void DriveTo(const Game& g, Bot& bot, const Vec& to, float speed, bool legs, uint32_t now);  // these, all the time
 void ForGates(const Game& g, Bot& bot, const Vec& to, uint32_t now);  // a car that stands before a gate of the town: it opens
 bool LineFree(const Game& g, const Vec& from, const Vec& to, uint32_t ignore, uint32_t passes = 7, uint32_t what = 1 | 16);
+struct Struck {
+  bool hit = false;
+  uint32_t thing = 0;
+  Vec at{};
+};
+Struck Probe(const Game& g, Vec from, const Vec& to, uint32_t ignore, uint32_t passes = 7, uint32_t what = 1 | 16);
 // Down in a canal or a drain, where the next road is the street above and the game's drivers turn round for it: true while
 // they drive on by sight instead. Called all the time, before what follows the roads.
 bool BySight(const Game& g, Bot& bot, const Vec& to, float speed, uint32_t now);
 bool LooksForWayOut(const Bot& bot);  // they stand still for it
 bool OffTheDeck(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t now);  // true while they get down from a boat or a car
 bool OnWayOut(const Bot& bot);       // and drive it
+void LookForWayIn(const Game& g, Bot& bot, const Vec& to, uint32_t now);  // to a place with walls round it: WayOut does it from there on
+bool CameIn(const Bot& bot, Vec& from);
+void SawWayIn(const Bot& bot, Vec& at);                                   // they stand before the opening; the line that leads in
+int WayOverApron(const Game& g, Bot& bot, const Vec& to, float half, uint32_t now, std::vector<Vec>& corners);  // the same for a plane that rolls
+bool LostWayIn(const Bot& bot);                                           // they had one and have come off it
 void WedgedAgain(Bot& bot, const Vec& at, uint32_t now);  // on foot, between things the game's own ways do not know of
 bool FeelsWay(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t now);  // round those: true while they are at it
 bool LeavesWater(const Game& g, uint32_t player, const Vec* to, uint32_t now);  // up onto a ship or a quay, when what they want is there: true while they are at it

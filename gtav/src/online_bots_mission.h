@@ -181,6 +181,9 @@ bool FlyTo(const Mission& m, uint32_t player, const Vec& to, float radius, bool 
 bool HasGuns(uint32_t model);       // an aircraft whose pilot can shoot
 bool RidesOn(const Game& g, uint32_t player, uint32_t vehicle, const Vec& to, uint32_t now);  // beside a mate who goes there too
 bool WaitsFarOff(uint32_t player);  // on the nearest runway to a place without one
+bool Cushioned(uint32_t vehicle);  // a plane on the ground with a bot at the stick: bumps do not hurt it
+void SparesAgain();                // what protects the job's vehicles has been changed by somebody else: set it again
+bool ParksAt(const Mission& m, uint32_t player, const Vec& place, float radius, uint32_t now);  // on from the runway beside a place to the very place
 bool NoWayUpFrom(const Game& g, uint32_t vehicle);  // a plane down where no plane takes off
 void LeaveGround(uint32_t player);
 bool InTheWay(const Game& g, uint32_t vehicle);  // does a car or another plane stand right before the nose?
