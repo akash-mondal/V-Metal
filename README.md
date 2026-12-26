@@ -169,7 +169,9 @@ the loading screen, the character wheel, or the pause menu.
 - **Contact missions made for one** start with you alone.
 - **Free roam with a full lobby.** 15 computer players, new ones every time, do what they please all
   over the map: races, hunting, fishing, flying, stunts, a round of drinks, feuds, tanks and about 190
-  other things. Low ranks have a pistol and an old car, high ranks the big guns and a hangar.
+  other things, something new every five minutes. They cruise alone and team up for what takes more than
+  one, and they drive like players: through the lights and past everybody. Low ranks have a pistol and
+  an old car, high ranks the big guns and a hangar.
 - **They leave you alone until you attack them.** Then they come back for you until they have got you once or you are a
   kilometre away, and the game's own kill counter keeps score.
 - **Bodyguards.** Walk up to one and they greet you. Press right on the D-pad (or the button that
@@ -177,8 +179,8 @@ the loading screen, the character wheel, or the pause menu.
   full, follow you by helicopter, fight for you and come back when they die. The same button lets them go.
 
 `gtav_online_bots` sets how many computer players join a job (-1 fills every place), `gtav_online_life`
-how many are in free roam (15), and `gtav_online_bot_skill` how good they are (1 easy to 4 brutal, 3 by
-default).
+how many are in free roam (15), `gtav_online_life_minutes` after how long they move on to something else
+(5), and `gtav_online_bot_skill` how good they are (1 easy to 4 brutal, 3 by default).
 
 > [!NOTE]
 > **It needs files this project can't give you.** The lists of jobs, the jobs themselves and the

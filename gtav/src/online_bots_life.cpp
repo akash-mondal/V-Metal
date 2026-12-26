@@ -28,6 +28,7 @@
 #endif
 
 REXCVAR_DEFINE_INT32(gtav_online_life_company, 7, "GTAV", "How many of the lobby should be about the player at least, wherever that is; more of them may be");
+REXCVAR_DEFINE_INT32(gtav_online_life_minutes, 5, "GTAV", "After how many minutes everybody in the lobby moves on to something else");
 REXCVAR_DECLARE(int32_t, gtav_online_bot_skill);
 REXCVAR_DEFINE_INT32(gtav_online_life, 15, "GTAV", "With --xlive_local: how many computer players are in the lobby of free roam (0 = none, up to 30)");
 
@@ -109,9 +110,10 @@ enum : uint32_t {
   kEndBlipName = 0x82C80840,
 };
 
-constexpr uint32_t kByRoad = 786603;                             // stops at lights, goes round things
+constexpr uint32_t kByRoad = 786603;                             // stops at lights, goes round things: only for the town's own
+// As the crews of the jobs drive: no light, no queue and no lane counts; round everything, over the pavement, against the traffic.
+constexpr uint32_t kLikePlayers = 4 | 8 | 16 | 32 | 256 | 512 | 1u << 18 | 1u << 19 | 1u << 21;
 constexpr uint32_t kFast = 786468 | 1u << 21 | 1u << 22;         // round everything, short cuts too: only towards something near
-constexpr uint32_t kHurries = 786468;                            // round everything, but on the roads
 constexpr uint32_t kOverLand = 1u << 24 | 4 | 16 | 32;           // straight at it
 constexpr uint32_t kCop = Joaat("s_m_y_cop_01"), kCopGroup = Joaat("COP"), kOwnGroup = Joaat("LOBBY_PEOPLE"), kGuardGroup = Joaat("LOBBY_GUARDS"), kBareHands = Joaat("weapon_unarmed");
 constexpr uint32_t kGoThere = 4, kAttackIt = 6, kFleeFrom = 8;   // what a pilot or a driver is told to do
@@ -130,6 +132,9 @@ struct Person : Bot {
   std::array<const Activity*, 5> lately{};
   // Now.
   uint32_t angry_until = 0;     // at the player
+  uint32_t afoot_until = 0;     // and the car does not get them there
+  float nearest = 0;            // with the car
+  uint32_t nearer_since = 0;
   Vec stood;                    // to see who is stuck
   uint32_t stood_since = 0, next_at = 0, target = 0;
   int leg = -1;                 // of the way
@@ -145,6 +150,9 @@ struct Person : Bot {
   bool grudge = false;          // was attacked: comes back for the player, until they have killed them once or are far apart
   int bumps = 0;                // in traffic
   uint32_t bumped_at = 0;
+  uint32_t pedal_at = 0;        // changes the pace, the next time
+  float pedal = 1.0f;
+  uint32_t cruises_since = 0;   // to the place in spot
   bool guard = false;           // was taken along by the player
   uint32_t taken_at = 0;        // when that was
   bool returns = false;         // has gone too far after one of them
@@ -170,7 +178,9 @@ struct Party {
   bool going = false;         // on the way there, each in their own car
   Vec place;                  // where it is done
   Vec at;                     // of the dot
+  uint32_t since = 0;         // when they decided on it
   uint32_t until = 0;         // when they have had enough of it
+  float haste = 0;            // of a dot on its way: nobody spends half of the time on the road
   uint32_t due = 0, looked_at = 0, met_at = 0;
   uint32_t coming_until = 0, came_at = 0;  // the rest of a group, one after the other
   float along = 0;            // on their way: a point and the part of the way to the next one
@@ -197,6 +207,7 @@ struct Life {
   uint32_t came_at = 0, free_since = 0, busy_since = 0, joins_at = 0;
   int near = 0;
   bool indoors = false;       // the player
+  bool walks = false;         // the player too, out in the street
   bool flying = false;        // the player too, high enough
   Vec you_at;
   std::vector<uint32_t> foes;  // whom those with the player fight
@@ -300,9 +311,18 @@ void TakesOut(const Game& g, Person& who, bool shows) {
     if (who.car = found ? found : who.garage[size_t(Random(int(who.garage.size())))]; !shows || !g.Call(kIsThisModelABicycle, {who.car})) break;
 }
 
+int FreeSlot() {
+  std::array<bool, kLobbyMost> taken{};
+  for (const auto& p : g_life.parties)
+    for (const Person& who : p->people)
+      if (who.slot >= 0) taken[size_t(who.slot)] = true;
+  return int(std::find(taken.begin(), taken.end(), false) - taken.begin()) % int(kLobbyMost);
+}
+
 Person NewPerson(const Game& g, uint32_t now) {
   Person who;
   static_cast<Bot&>(who) = RandomPerson(std::max(1u, g.Global(PlayerInfo(0) + 184)));
+  who.slot = FreeSlot();
   // Every lobby has beginners and those who have played for years.
   const int of = Random(100);
   who.level = uint32_t(of < 25 ? 1 + Random(15) : of < 58 ? 16 + Random(45) : of < 84 ? 61 + Random(60) : of < 97 ? 121 + Random(230) : 350 + Random(450));
@@ -345,16 +365,22 @@ Person NewPerson(const Game& g, uint32_t now) {
 
 // ---- what they pick -----------------------------------------------------------------------------
 
+// How they drive: nobody here keeps to the rules of the road, some less than others. 0 = in a hurry, 1 = flat out.
+float Wild(const Person& who) { return std::clamp(0.5f * who.likes[size_t(Taste::kSpeed)] + 0.3f * who.likes[size_t(Taste::kTrouble)] + 0.01f * float(who.dice % 45), 0.0f, 1.0f); }
+float Pace(const Person& who) { return (26.0f + 14.0f * Wild(who)) * who.pedal; }  // metres a second in town
+
+bool OnRoads(int way) { return way == 3 || way == 4 || way == 5 || way == 13 || way == 23 || way == 24 || way == 25 || way == 26; }
+
 float Speed(const Party& p) {
   if (p.people.front().grudge) return 30.0f;
   if (p.people.front().guard) return g_life.flying || Distance2D(p.at, p.place) > 2500.0f ? 70.0f : 34.0f;
-  if (p.going) return p.people.front().craft && Distance2D(p.at, p.place) > 2500.0f ? 45.0f : 17.0f;
+  if (p.going) return std::max(p.haste, p.people.front().craft && Distance2D(p.at, p.place) > 2500.0f ? 45.0f : 23.0f);
   switch (p.row->kind) {
     case Kind::kClimb: return 2.2f;
     case Kind::kSail: return 14.0f;
     case Kind::kFly: case Kind::kDogfight: return 45.0f;
     case Kind::kRace: return 26.0f;
-    case Kind::kRoute: return 13.0f;
+    case Kind::kRoute: return OnRoads(p.row->way) ? 22.0f : 11.0f;
     case Kind::kScene: case Kind::kClub: case Kind::kMeet: case Kind::kCircles: case Kind::kRob: return 0;
     default: return OnFoot(p.row->kind) ? 1.4f : 9.0f;
   }
@@ -378,6 +404,12 @@ bool Loose(const Party& p) {
   const Kind k = p.row->kind;
   return k == Kind::kCruise || k == Kind::kScene || k == Kind::kWalk || k == Kind::kMeet || k == Kind::kRoute || k == Kind::kClimb || k == Kind::kCircles || k == Kind::kFly;
 }
+
+// Everybody does something else after that time. The way there counts, but some of it is left once they are there.
+uint32_t TurnMs() { return uint32_t(std::clamp(int(REXCVAR_GET(gtav_online_life_minutes)), 1, 120)) * 60000u; }
+
+// Would they come along with others? Not when they have only just begun with something, but in a new lobby.
+bool ComesAlong(const Party& p, uint32_t now) { return Loose(p) && (!g_life.full || int32_t(now - p.since) > int32_t(TurnMs() / 10 * 6)); }
 
 // How many more may go into groups of more than two: about half of the lobby is by itself or in pairs.
 size_t RoomForGroups(const Party& p) {
@@ -405,7 +437,7 @@ const Activity* Choose(const Party& p, const You& you, bool beside) {
   const Person& who = p.people.front();
   size_t loose = 0;
   for (const auto& other : g_life.parties)
-    if (other.get() != &p && Loose(*other)) loose += other->people.size();
+    if (other.get() != &p && ComesAlong(*other, you.now)) loose += other->people.size();
   const size_t room = std::max(RoomForGroups(p), p.people.size());
   const bool thin = !p.here && g_life.near < Company() / 2;
   const bool trouble = std::any_of(g_life.parties.begin(), g_life.parties.end(), [&](const auto& other) { return other.get() != &p && other->row && other->row->taste == Taste::kTrouble && other->people.size() > 2; });
@@ -437,7 +469,7 @@ void Unneeded(const Game& g, uint32_t& entity) {
   entity = 0;
 }
 
-uint32_t LengthOf(const Activity& a) { return uint32_t(Random(float(a.least_min), float(a.most_min) + 0.5f) * 60000.0f); }
+void Arrive(Party& p, uint32_t now) { p.going = false, p.until = std::max(p.since + TurnMs(), now + TurnMs() * 2 / 5); }
 
 // They begin with it: from where they are, or, when the world has just been loaded, in the middle of it.
 bool Begin(const Game& g, Party& p, const Activity& a, bool amid, const You& you) {
@@ -467,7 +499,9 @@ bool Begin(const Game& g, Party& p, const Activity& a, bool amid, const You& you
   }
   if (amid) p.at = p.place;
   p.going = !amid && Distance2D(p.at, p.place) > 50.0f;
-  p.until = p.going ? 0 : you.now + (amid ? uint32_t(Random(0.3f, 1.0f) * float(LengthOf(a))) : LengthOf(a));
+  p.haste = Distance2D(p.at, p.place) / (float(TurnMs()) / 3000.0f);
+  const uint32_t left = amid && !g_life.full ? uint32_t(Random(0.1f, 1.0f) * float(TurnMs())) : TurnMs();  // a new lobby: not all of them at the same moment
+  p.since = you.now + left - TurnMs(), p.until = p.going ? 0 : you.now + left;
   for (Person& who : p.people) {
     if (!who.ped) TakesOut(g, who, a.kind == Kind::kMeet || a.kind == Kind::kRace || a.kind == Kind::kCircles);
     std::rotate(who.lately.begin(), who.lately.end() - 1, who.lately.end()), who.lately[0] = &a;
@@ -487,7 +521,7 @@ void Part(Party& p, size_t from, const You& you, bool go_on = false) {
   while (p.people.size() > from) {
     auto own = std::make_unique<Party>();
     own->row = p.row, own->here = p.here, own->place = own->at = p.people.back().ped ? p.people.back().seen_at : p.at, own->on_foot = p.on_foot, own->model = p.model, own->busy_with = p.busy_with, own->animal = p.animal;
-    own->until = go_on ? p.until : you.now, own->along = p.along;
+    own->since = p.since, own->haste = p.haste, own->until = go_on ? p.until : you.now, own->along = p.along;
     if (go_on) own->going = p.going, own->turn = p.turn, own->phase = p.phase + 0.3f, own->due = you.now + 4000;
     own->people.push_back(std::move(p.people.back()));
     p.people.pop_back();
@@ -508,8 +542,9 @@ void Next(const Game& g, Party& p, bool amid, const You& you, bool beside = fals
     const size_t wants = std::min(size_t(a->least + Random(a->most - a->least + 1)), std::max({size_t(a->least), size_t(2), RoomForGroups(p)}));
     std::vector<Party*> free;
     for (const auto& other : g_life.parties)
-      if (other.get() != &p && Loose(*other)) free.push_back(other.get());
-    std::sort(free.begin(), free.end(), [&](const Party* x, const Party* y) { return Distance2D(x->at, p.at) < Distance2D(y->at, p.at); });
+      if (other.get() != &p && ComesAlong(*other, you.now)) free.push_back(other.get());
+    const auto worth = [&](const Party* o) { return Distance2D(o->at, p.at) + 8.0f * std::max(0.0f, float(int32_t(o->since + TurnMs() - you.now)) / 1000.0f); };  // near, and nearly through with what they do
+    std::sort(free.begin(), free.end(), [&](const Party* x, const Party* y) { return worth(x) < worth(y); });
     size_t there_are = p.people.size();
     for (const Party* other : free) there_are += other->people.size();
     if (there_are < a->least) continue;
@@ -562,7 +597,7 @@ void Bring(const Game& g, const You& you) {
   }
   if (far.empty()) far = std::move(busy);  // then somebody leaves what they are doing
   if (soon >= Company() || far.empty()) return;
-  Party& p = *far[size_t(Random(int(far.size())))];
+  Party& p = **std::min_element(far.begin(), far.end(), [](const Party* x, const Party* y) { return int32_t(x->since - y->since) < 0; });  // the longest at it
   const float round = Random(0.0f, 6.2832f);
   p.at = you.at + Vec{std::cos(round), std::sin(round), 0} * Random(150.0f, 330.0f);
   Next(g, p, true, you, true);
@@ -581,7 +616,7 @@ void MoveDot(Party& p, uint32_t ms, const You& you) {
   const float metres = Speed(p) * float(ms) / 1000.0f;
   if (p.going) {
     const float away = Distance2D(p.at, p.place);
-    if (away <= metres + 5.0f) p.at = p.place, p.going = false, p.until = you.now + LengthOf(row);
+    if (away <= metres + 5.0f) p.at = p.place, Arrive(p, you.now);
     else p.at = p.at + (p.place - p.at) * (metres / away);
   } else if (row.way) {
     const Way& way = kWays[row.way];
@@ -701,7 +736,7 @@ void Toughen(const Game& g, Person& who) {
 }
 
 void SetUp(const Game& g, const Party& p, Person& who, uint32_t now) {
-  who.weapon = 0, who.died_at = who.down_at = 0, who.prey = 0, who.angry_until = 0, who.boarding_at = 0, who.detour = 0, who.backing_until = 0;
+  who.weapon = 0, who.died_at = who.down_at = 0, who.prey = 0, who.angry_until = who.afoot_until = 0, who.nearest = 1e6f, who.boarding_at = 0, who.detour = 0, who.backing_until = 0;
   who.doing = Doing::kNothing, who.target = 0, who.leg = -1, who.next_at = 0, who.step = 0, who.step_at = 0, who.spot = {};
   who.stood = who.seen_at = g.Coords(who.ped), who.stood_since = now;
   DressUp(g, who);
@@ -710,7 +745,7 @@ void SetUp(const Game& g, const Party& p, Person& who, uint32_t now) {
   g.Call(kSetCanAttackFriendly, {who.ped, 1, 0});  // they are all of one group, and quarrel all the same
   g.Call(kSetBlockingOfNonTemporaryEvents, {who.ped, 1});
   g.Call(kSetPedDiesInWater, {who.ped, 0});
-  if (who.vehicle) g.Call(kSetDriverAbility, {who.ped, F(1.0f)}), g.Call(kSetPedCanBeKnockedOffVehicle, {who.ped, 1});
+  if (who.vehicle) g.Call(kSetDriverAbility, {who.ped, F(0.8f + 0.2f * who.skill)}), g.Call(kSetDriverAggressiveness, {who.ped, F(0.4f + 0.6f * Wild(who))}), g.Call(kSetPedCanBeKnockedOffVehicle, {who.ped, 1});
   PersonOnMap(g, who);
 }
 
@@ -734,8 +769,6 @@ bool RoadNear(const Game& g, const Vec& near, int nth, Vec& at, float& heading) 
 bool Free(const Game& g, const Party& p, const Vec& at) {
   return std::none_of(p.people.begin(), p.people.end(), [&](const Person& who) { return who.vehicle && Distance(g.Coords(who.vehicle), at) < 7.5f; });
 }
-
-bool OnRoads(int way) { return way == 3 || way == 4 || way == 5 || way == 13 || way == 23 || way == 24 || way == 25 || way == 26; }
 
 // The next of a group: one a frame at most. False while something is missing.
 bool Make(const Game& g, Party& p, size_t i, const You& you) {
@@ -930,6 +963,75 @@ uint32_t Victim(const Game& g, const Person& who, const You& you, float reach, f
   return 0;
 }
 
+// Sits at the wheel, and the car has not moved for a while: longer than at a red light.
+bool Idles(const Person& who, uint32_t now) { return who.vehicle && now - who.stood_since > 7000; }
+
+void Stroll(const Game& g, Person& who, float speed, uint32_t style, uint32_t now) {
+  if (who.doing == Doing::kElsewhere && now - who.tasked_at < (Idles(who, now) ? 6000u : 60000u)) return;
+  who.doing = Doing::kElsewhere, who.tasked_at = now;
+  if (who.vehicle) g.Call(kTaskVehicleDriveWander, {who.ped, who.vehicle, F(speed), style});
+  else g.Call(kTaskWanderStandard, {who.ped, F(40000.0f), 0});
+}
+
+// Nobody holds one speed for long: they let go, and floor it again, and use the horn on whoever is in the way.
+void TakesTheRoad(const Game& g, Person& who, const Vec& to, uint32_t now, float most = 100.0f) {
+  if (int32_t(now - who.pedal_at) >= 0) {
+    who.pedal = who.pedal_at ? Random(0.7f, 1.2f) : 1.0f, who.pedal_at = now + uint32_t(Random(5000, 16000));
+    if (Random(6) == 0) g.Call(kStartVehicleHorn, {who.vehicle, uint32_t(Random(200, 1500)), 0, 0});
+  }
+  // Whoever is on foot in front of them is the player, now and then: past them, not over them.
+  if (const Vec at = g.Coords(who.vehicle), off = g_life.you_at - at; g_life.walks && Distance(at, g_life.you_at) < 50.0f) {
+    const float turn = AsFloat(g.Call(kGetEntityHeading, {who.vehicle})) / 57.29578f;
+    if (-std::sin(turn) * off.x + std::cos(turn) * off.y > 0.6f * Distance2D(at, g_life.you_at)) most = std::min(most, 7.0f);
+  }
+  RoadTo(g, who, to, std::min(Pace(who), most), now);
+}
+
+// A club rides as one: the others stay behind the first of them, one after the other.
+bool RidesAlong(const Game& g, const Party& p, Person& who, uint32_t now) {
+  const Person& first = p.people.front();
+  if (&who == &first || first.gone || !g.Exists(first.vehicle) || g.Dead(first.ped)) return false;
+  const Vec to = g.Coords(first.vehicle);
+  const float away = Distance2D(g.Coords(who.vehicle), to);
+  if (away > 250.0f || (away > 30.0f && Idles(who, now))) return RoadTo(g, who, to, 42.0f, now), true;
+  if (who.doing == Doing::kGoing && now - who.tasked_at < 7000) return true;
+  who.doing = Doing::kGoing, who.tasked_at = now;
+  g.Call(kTaskVehicleEscort, {who.ped, who.vehicle, first.vehicle, kNone, F(42.0f), kLikePlayers, F(4.0f + 5.0f * float(&who - &first)), 20, F(20.0f)});
+  return true;
+}
+
+// How fast the first of a club may go, for the others to keep up.
+float LeadsAt(const Game& g, const Party& p, const Person& who) {
+  if (p.people.size() < 2) return 100.0f;
+  float last = 0;
+  for (const Person& other : p.people)
+    if (&other != &who && !other.gone && g.Exists(other.vehicle)) last = std::max(last, Distance2D(g.Coords(other.vehicle), g.Coords(who.vehicle)));
+  return last > 110.0f ? 5.0f : last > 60.0f ? 10.0f : 18.0f;
+}
+
+// About a place, or about wherever they are: from one street to the next, each time to one they pick.
+void Cruises(const Game& g, const Party& p, Person& who, uint32_t now) {
+  if (RidesAlong(g, p, who, now)) return;
+  const Vec at = g.Coords(who.vehicle);
+  const float round = p.row->radius ? p.row->radius : 700.0f;
+  if (!who.spot.x || Distance2D(at, who.spot) < std::min(80.0f, 0.35f * round) || now - who.cruises_since > 60000) {
+    who.cruises_since = now, who.spot = {};
+    const float faces = AsFloat(g.Call(kGetEntityHeading, {who.vehicle})) / 57.29578f;
+    for (int t = 0; t < 14; t++) {
+      const float turn = Random(0.0f, 6.2832f);
+      Vec there;
+      float heading = 0;
+      if (!RoadNear(g, p.place + Vec{std::cos(turn), std::sin(turn), 0} * Random(0.2f * round, round), 0, there, heading) || Distance2D(there, p.place) > round + 80.0f || Distance2D(there, at) < std::min(0.5f * round, 130.0f)) continue;
+      if (p.people.size() > 1 && t < 10 && std::cos(faces) * (there.y - at.y) - std::sin(faces) * (there.x - at.x) < 0.4f * Distance2D(there, at)) continue;  // a club does not turn round in the road
+      who.spot = there;
+      break;
+    }
+    if (!who.spot.x) who.cruises_since = now - 57000;  // again in a moment
+  }
+  if (who.spot.x) TakesTheRoad(g, who, who.spot, now, LeadsAt(g, p, who));
+  else Stroll(g, who, Pace(who), kLikePlayers, now);
+}
+
 void OnTheWay(const Game& g, Party& p, Person& who, uint32_t now) {
   const Way& way = kWays[p.row->way];
   const int last = Points(way) - 1;
@@ -937,13 +1039,14 @@ void OnTheWay(const Game& g, Party& p, Person& who, uint32_t now) {
   const bool race = p.row->kind == Kind::kRace, water = p.row->kind == Kind::kSail, foot = p.on_foot;
   if (who.leg < 0) who.leg = std::clamp(int(p.along) + (p.turn > 0 ? 1 : 0), 0, last), who.doing = Doing::kNothing;
   Vec to = PointOf(way, who.leg);
-  if (Distance2D(at, to) < (water ? 45.0f : foot ? 6.0f : 18.0f)) {
+  if (Distance2D(at, to) < (water ? 45.0f : foot ? 6.0f : !race && OnRoads(p.row->way) ? 70.0f : 18.0f)) {
     if (who.leg == last) p.turn = -1;
     else if (who.leg == 0) p.turn = 1;
     who.leg = std::clamp(who.leg + p.turn, 0, last), who.doing = Doing::kNothing;
     to = PointOf(way, who.leg);
   }
   if (&who == &p.people.front()) p.along = std::clamp(float(who.leg) - 0.5f * float(p.turn), 0.0f, float(last) - 0.01f);
+  if (!race && !water && !foot && OnRoads(p.row->way)) return TakesTheRoad(g, who, to, now);
   if (who.doing == Doing::kGoing && now - who.tasked_at < 20000) return;
   who.doing = Doing::kGoing, who.tasked_at = now;
   if (foot) {
@@ -952,8 +1055,8 @@ void OnTheWay(const Game& g, Party& p, Person& who, uint32_t now) {
     g.Call(kTaskBoatMission, {who.ped, who.vehicle, 0, 0, F(to.x), F(to.y), F(to.z), kGoThere, F(22.0f + 10.0f * who.skill), 786469, F(8.0f), 1071});
   } else {
     const bool road = OnRoads(p.row->way);
-    const float speed = race ? 30.0f + 16.0f * who.skill : road ? 19.0f : 9.0f + 6.0f * who.skill;
-    g.Call(kTaskVehicleDriveToCoord, {who.ped, who.vehicle, F(to.x), F(to.y), F(to.z), F(speed), F(1.0f), 0, road ? (race ? kFast : kByRoad) : kOverLand, F(8.0f), F(-1.0f)});
+    const float speed = race ? 30.0f + 16.0f * who.skill : 10.0f + 7.0f * Wild(who);
+    g.Call(kTaskVehicleDriveToCoord, {who.ped, who.vehicle, F(to.x), F(to.y), F(to.z), F(speed), F(1.0f), 0, road ? kFast : kOverLand, F(8.0f), F(-1.0f)});
   }
 }
 
@@ -977,17 +1080,15 @@ uint32_t OtherOf(const Game& g, const Party& p, const Person& who) {
   return 0;
 }
 
-// Sits at the wheel, and the car has not moved for a while: longer than at a red light.
-bool Idles(const Person& who, uint32_t now) { return who.vehicle && now - who.stood_since > 7000; }
-
 // Against a wall or a tree: back a little, each time another way, and then on. True as long as it lasts.
 bool BacksOff(const Game& g, const Party& p, Person& who, uint32_t now) {
+  const Kind k = p.row->kind;
+  if (p.going || k == Kind::kCruise || (k == Kind::kRoute && OnRoads(p.row->way)) || (k == Kind::kSteal && who.step >= 2)) return false;  // that driving gets free by itself, see RoadTo
   if (who.backing_until && int32_t(now - who.backing_until) < 0) return true;
   if (!Idles(who, now)) {
     if (now - who.stood_since < 1000) who.detour = 0;
     return false;
   }
-  const Kind k = p.row->kind;
   if ((!p.going && (InAir(k) || k == Kind::kSail || k == Kind::kMeet || k == Kind::kCircles || k == Kind::kRampage)) || now - who.backing_until < 6000) return false;
   if (g.Call(kGetVehiclePedIsIn, {who.ped, 0}) != who.vehicle || g.Call(kIsVehicleStoppedAtTrafficLights, {who.vehicle})) return false;
   static constexpr uint32_t kTurns[] = {28, 13, 23, 14};  // back, back to the left, ahead, back to the right
@@ -995,13 +1096,6 @@ bool BacksOff(const Game& g, const Party& p, Person& who, uint32_t now) {
   who.detour++, who.backing_until = now + 1800, who.doing = Doing::kNothing;
   REXLOG_INFO("[online] life: {} [{}] backs off, {}", who.name, p.row->what, who.detour);
   return true;
-}
-
-void Stroll(const Game& g, Person& who, float speed, uint32_t style, uint32_t now) {
-  if (who.doing == Doing::kElsewhere && now - who.tasked_at < (Idles(who, now) ? 6000u : 60000u)) return;
-  who.doing = Doing::kElsewhere, who.tasked_at = now;
-  if (who.vehicle) g.Call(kTaskVehicleDriveWander, {who.ped, who.vehicle, F(speed), style});
-  else g.Call(kTaskWanderStandard, {who.ped, F(40000.0f), 0});
 }
 
 void Rampage(const Game& g, Party& p, Person& who, const You& you) {
@@ -1021,7 +1115,7 @@ void Rampage(const Game& g, Party& p, Person& who, const You& you) {
       else g.Call(kTaskCombatPed, {who.ped, it, 0, 16});
       return;
     }
-  Stroll(g, who, tank ? 9.0f : 14.0f, kHurries, you.now);
+  Stroll(g, who, tank ? 9.0f : 14.0f, kLikePlayers, you.now);
 }
 
 void Hunts(const Game& g, Party& p, Person& who, uint32_t now) {
@@ -1048,9 +1142,9 @@ void Hunts(const Game& g, Party& p, Person& who, uint32_t now) {
 
 // Away with the police behind.
 void Flees(const Game& g, Party& p, Person& who, uint32_t from, uint32_t now) {
-  if (!from || !g.Exists(from)) return Stroll(g, who, 34.0f, kHurries, now);
+  if (!from || !g.Exists(from)) return Stroll(g, who, 34.0f, kLikePlayers, now);
   if (who.doing == Doing::kGoing && now - who.tasked_at < (Idles(who, now) ? 5000u : 20000u)) return;
-  g.Call(kTaskVehicleMissionPedTarget, {who.ped, who.vehicle, from, kFleeFrom, F(38.0f), kHurries, F(500.0f), F(-1.0f), 1});
+  g.Call(kTaskVehicleMissionPedTarget, {who.ped, who.vehicle, from, kFleeFrom, F(38.0f), kLikePlayers, F(500.0f), F(-1.0f), 1});
   who.doing = Doing::kGoing, who.tasked_at = now;
 }
 
@@ -1105,12 +1199,7 @@ void GoesThere(const Game& g, Party& p, Person& who, const You& you) {
     return;
   }
   who.boarding_at = 0;
-  if (who.doing == Doing::kGoing && you.now - who.tasked_at < 25000) return;
-  who.doing = Doing::kGoing, who.tasked_at = you.now;
-  const bool hurries = who.likes[size_t(Taste::kSpeed)] > 0.6f || who.likes[size_t(Taste::kTrouble)] > 0.6f;
-  const float speed = (hurries ? 21.0f : 13.0f) + 8.0f * who.skill;
-  if (away > 200.0f) g.Call(kTaskVehicleDriveToCoordLongrange, {who.ped, who.vehicle, F(p.place.x), F(p.place.y), F(p.place.z), F(speed), hurries ? kHurries : kByRoad, F(20.0f)});
-  else g.Call(kTaskVehicleDriveToCoord, {who.ped, who.vehicle, F(p.place.x), F(p.place.y), F(p.place.z), F(std::min(speed, 14.0f)), F(1.0f), 0, hurries ? kFast : kByRoad, F(8.0f), F(-1.0f)});
+  TakesTheRoad(g, who, p.place, you.now);
 }
 
 // Busy with something on one spot, of their own choice within the place.
@@ -1167,7 +1256,6 @@ void Steals(const Game& g, Party& p, Person& who, const You& you) {
   const uint32_t now = you.now;
   const Vec at = g.Coords(who.ped), docks{kDocks[0], kDocks[1], kDocks[2]};
   if (!who.step_at) who.step_at = now;
-  if (who.step < 2) p.until = std::max(p.until, now + 240000);
   switch (who.step) {
     case 0: {
       if (now - who.step_at > 60000) return void(p.until = now);
@@ -1196,9 +1284,7 @@ void Steals(const Game& g, Party& p, Person& who, const You& you) {
         return void(p.until = now);
       }
       if (now - who.step_at < 40000) p.crime_at = now;
-      if (who.doing == Doing::kGoing && now - who.tasked_at < 30000) return;
-      who.doing = Doing::kGoing, who.tasked_at = now;
-      g.Call(kTaskVehicleDriveToCoordLongrange, {who.ped, who.vehicle, F(docks.x), F(docks.y), F(docks.z), F(21.0f + 8.0f * who.skill), kHurries, F(15.0f)});
+      TakesTheRoad(g, who, docks, now);
   }
 }
 
@@ -1211,14 +1297,14 @@ void Bounty(const Game& g, Party& p, Person& who, const You& you) {
   uint32_t hunter = 0;
   for (Person& one : p.people)
     if (&one != prey && one.ped && !one.gone && !g.Dead(one.ped)) hunter = one.ped;
-  if (!hunter && p.coming_until) return Stroll(g, who, 14.0f, kByRoad, you.now);
+  if (!hunter && p.coming_until) return Stroll(g, who, Pace(who), kLikePlayers, you.now);
   if (!hunter) return void(p.until = std::min(p.until, you.now + 3000));
   if (&who == prey) {
     if (who.vehicle && g.Call(kIsPedInVehicle, {who.ped, who.vehicle, 0})) return Flees(g, p, who, hunter, you.now);
     Arm(g, who, GunOf(who, 1));
     return GoFor(g, who, hunter, you.now);
   }
-  if (HitsYou(g.Coords(who.ped), g.Coords(prey->ped), you, 0)) return Stroll(g, who, 20.0f, kHurries, you.now);
+  if (HitsYou(g.Coords(who.ped), g.Coords(prey->ped), you, 0)) return Stroll(g, who, 20.0f, kLikePlayers, you.now);
   Arm(g, who, GunOf(who, who.vehicle ? 0 : 1));
   p.crime_at = you.now;
   GoFor(g, who, prey->ped, you.now);
@@ -1251,7 +1337,7 @@ void GoAbout(const Game& g, Party& p, Person& who, const You& you) {
   }
   if (sits) who.boarding_at = 0;
   switch (row.kind) {
-    case Kind::kCruise: return Stroll(g, who, std::string_view(row.what).starts_with("hurries") ? 28.0f : 11.0f + 9.0f * who.skill, who.skill > 0.6f ? kHurries : kByRoad, now);
+    case Kind::kCruise: return Cruises(g, p, who, now);
     case Kind::kRoute: case Kind::kRace: case Kind::kSail: case Kind::kClimb: return OnTheWay(g, p, who, now);
     case Kind::kFly: return FliesRound(g, p, who, now);
     case Kind::kDogfight:
@@ -1413,17 +1499,35 @@ Person* Foe(Party& p) {
   return nullptr;
 }
 
-// After the player: on foot, or with their car when it is far.
+// After the player: with their car as long as it is far, and then from its window or on foot.
 void After(const Game& g, Person& who, const You& you, float away) {
   const bool sits = who.vehicle && g.Call(kIsPedInVehicle, {who.ped, who.vehicle, 0});
   if (!who.weapon || sits != who.picked_sitting || you.now - who.picked_at > 20000) Arm(g, who, Pick(who, away, sits, true)), who.picked_sitting = sits, who.picked_at = you.now;
-  if (!sits && away > 130.0f) {
-    if (who.vehicle && g.Exists(who.vehicle) && Distance2D(g.Coords(who.vehicle), g.Coords(who.ped)) < 60.0f) {
-      if (GetsIn(g, who, you)) return;
-    } else {
-      if (who.vehicle) Unneeded(g, who.vehicle);
-      CarComes(g, who, you);
+  if (away > 300.0f) who.afoot_until = 0;
+  const bool afoot = int32_t(who.afoot_until - you.now) > 0;
+  if (!sits) {
+    who.nearest = away, who.nearer_since = you.now;
+    if (away > 130.0f && !afoot) {
+      if (who.vehicle && g.Exists(who.vehicle) && Distance2D(g.Coords(who.vehicle), g.Coords(who.ped)) < 60.0f) {
+        if (GetsIn(g, who, you)) return;
+      } else {
+        if (who.vehicle) Unneeded(g, who.vehicle);
+        CarComes(g, who, you);
+      }
     }
+  } else if (away > (who.doing == Doing::kFighting ? 110.0f : 55.0f) && (g.Call(kIsThisModelACar, {who.vehicle_model}) || g.Call(kIsThisModelABike, {who.vehicle_model}))) {
+    who.boarding_at = 0;
+    const bool runs = you.vehicle && AsFloat(g.Call(kGetEntitySpeed, {you.vehicle})) > 4.0f;  // a chase is no reason to get out
+    if (runs || away < who.nearest - 12.0f || away > who.nearest + 90.0f) who.nearest = away, who.nearer_since = you.now;
+    if (!afoot && (you.now - who.nearer_since < 15000 || away > 220.0f)) return RoadTo(g, who, you.at, Pace(who), you.now);
+    if (!afoot) {
+      who.afoot_until = you.now + 60000, who.doing = Doing::kNothing;
+      REXLOG_INFO("[online] life: {} goes on without the car, {:.0f} m", who.name, away);
+    }
+    if (who.doing == Doing::kGoing && you.now - who.tasked_at < 4000) return;
+    g.Call(kTaskLeaveVehicle, {who.ped, who.vehicle, 0});
+    who.doing = Doing::kGoing, who.tasked_at = you.now;
+    return;
   }
   GoFor(g, who, you.ped, you.now);
 }
@@ -1465,23 +1569,26 @@ void Recruits(const Game& g, const You& you) {
   Life& l = g_life;
   Party* in = nullptr;
   size_t which = 0;
-  float best = kVeryNear;
+  float best = 100.0f;
+  const bool full = Guards() >= kMostGuards;
   const bool may = !you.dead && !you.vehicle && !l.indoors && g.Call(kIsPlayerControlOn, {0}) && !g.Call(kIsPauseMenuActive, {});
   if (may)
     for (const auto& p : l.parties)
       for (size_t k = 0; p->here && k < p->people.size(); k++) {
         const Person& who = p->people[k];
-        if (!who.ped || who.gone || who.died_at || who.grudge || (!who.guard && who.greeting != 2)) continue;
+        if (!who.ped || who.gone || who.died_at || who.grudge || (!who.guard && (full || who.greeting != 2))) continue;
         if (Distance(who.seen_at, you.at) > 12.0f || g.Dead(who.ped) || g.Call(kGetVehiclePedIsIn, {who.ped, 0})) continue;
         // Rather somebody new, and still the one just asked about when two stand side by side.
         // Those are about all the time: only when the player stands and has turned to them.
         if (who.guard && (you.now - who.taken_at < 15000 || l.foes.size() || !Faces(g, you, g.Coords(who.ped), 2.6f, 0.4f))) continue;
-        const float away = Distance(g.Coords(who.ped), you.at) + (who.guard ? 1.0f : who.ped == l.offered ? -0.8f : 0.0f);
-        if (away < best) best = away, in = p.get(), which = k;
+        const float away = Distance(g.Coords(who.ped), you.at) - (who.ped == l.offered ? 0.8f : 0.0f);
+        if (away > kVeryNear) continue;
+        const float order = away + (who.guard ? 1.0f : 0.0f);
+        if (order < best) best = order, in = p.get(), which = k;
       }
   const bool pressed = may && g.Call(kIsControlPressed, {0, kContext}), just_now = pressed && !l.button;
   l.button = pressed;
-  if (!in || (!in->people[which].guard && Guards() >= kMostGuards)) {
+  if (!in) {
     if (l.offered) l.offered = 0, g.Call(kClearHelp, {1});
     return;
   }
@@ -1702,10 +1809,10 @@ void KeepsUp(const Game& g, Person& who, const You& you, float away, int nth) {
   }
   if (away > 180.0f) {
     if (who.doing == Doing::kGoing && now - who.tasked_at < 5000) return;
-    g.Call(kTaskVehicleDriveToCoordLongrange, {who.ped, who.vehicle, F(you.at.x), F(you.at.y), F(you.at.z), F(48.0f), kHurries, F(12.0f)});
+    g.Call(kTaskVehicleDriveToCoordLongrange, {who.ped, who.vehicle, F(you.at.x), F(you.at.y), F(you.at.z), F(48.0f), kLikePlayers, F(12.0f)});
   } else if (you.vehicle && !g_life.flying) {
     if (who.doing == Doing::kGoing && now - who.tasked_at < 7000) return;
-    g.Call(kTaskVehicleEscort, {who.ped, who.vehicle, you.vehicle, kNone, F(48.0f), kHurries, F(8.0f + 7.0f * float(nth)), 20, F(20.0f)});
+    g.Call(kTaskVehicleEscort, {who.ped, who.vehicle, you.vehicle, kNone, F(48.0f), kLikePlayers, F(8.0f + 7.0f * float(nth)), 20, F(20.0f)});
   } else {
     if (who.doing == Doing::kGoing && now - who.tasked_at < 4000) return;
     g.Call(kTaskVehicleDriveToCoord, {who.ped, who.vehicle, F(you.at.x), F(you.at.y), F(you.at.z), F(24.0f), F(1.0f), 0, kFast, F(9.0f), F(-1.0f)});
@@ -1852,7 +1959,7 @@ bool Feuds(const Game& g, Party& p, Person& who, const You& you) {
   if (!other->rival) Quarrel(*other, who, you.now, 60000);  // shoots back
   const bool sits = who.vehicle && g.Call(kIsPedInVehicle, {who.ped, who.vehicle, 0});
   if (HitsYou(who.seen_at, other->seen_at, you, 0)) {
-    if (sits) Stroll(g, who, 20.0f, kHurries, you.now);
+    if (sits) Stroll(g, who, 20.0f, kLikePlayers, you.now);
     else Stroll(g, who, 0, 0, you.now);
     return true;
   }
@@ -2024,7 +2131,7 @@ void Meets(const Game& g, Party& p, const You& you) {
   if (!there) return;
   if (!p.met_at) p.met_at = you.now;
   if (there < all && you.now - p.met_at < 30000) return;
-  p.going = false, p.until = you.now + LengthOf(*p.row);
+  Arrive(p, you.now);
   for (Person& who : p.people) who.doing = Doing::kNothing, who.boarding_at = 0;
   REXLOG_INFO("[online] life: {} {}: there, {} of {}", p.people.front().name, p.row->what, there, all);
 }
@@ -2043,7 +2150,7 @@ void Return(Party& p, size_t i, const You& you) {
   }
   who.gone = false, who.back_at = who.died_at = 0, who.ped = who.vehicle = 0, who.weapon = 0;
   who.car = who.garage[size_t(Random(int(who.garage.size())))];
-  own->row = &kActivities[0], own->until = own->going ? 0 : you.now, own->due = you.now + (own->going ? 300 : 5000);
+  own->row = &kActivities[0], own->since = you.now, own->until = own->going ? 0 : you.now, own->due = you.now + (own->going ? 300 : 5000);
   own->people.push_back(std::move(who));
   p.people.erase(p.people.begin() + ptrdiff_t(i));
   g_life.parties.push_back(std::move(own));
@@ -2115,7 +2222,7 @@ void LifeTick(const Game& g, bool busy, bool indoors) {
     l.parties.clear();
     auto p = std::make_unique<Party>();
     p->at = you.at;
-    for (int i = 0; i < std::max<int>(a.least, a.most); i++) p->people.push_back(NewPerson(g, you.now));
+    for (int i = 0; i < std::max<int>(a.least, a.most); i++) p->people.push_back(NewPerson(g, you.now)), p->people.back().slot = i;
     for (Person& who : p->people)
       while (InAir(a.kind) && !who.craft) { if ((who.craft = OneOf(g, kOwnCraft[size_t(Random(int(std::size(kOwnCraft))))].names))) who.hangar.push_back(who.craft); }
     if (Begin(g, *p, a, true, you)) l.parties.push_back(std::move(p));
@@ -2139,7 +2246,7 @@ void LifeTick(const Game& g, bool busy, bool indoors) {
     l.joins_at = you.now + uint32_t(Random(5000, 40000));
   }
 
-  l.near = 0, l.you_at = you.at;
+  l.near = 0, l.you_at = you.at, l.walks = !you.vehicle && !indoors;
   bool angry = false;
   for (const auto& p : l.parties)
     for (const Person& who : p->people) l.near += who.ped != 0, angry |= who.angry_until != 0;

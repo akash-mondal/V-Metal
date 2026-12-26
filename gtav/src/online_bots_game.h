@@ -355,6 +355,7 @@ struct Bot {
 
   // In the world.
   uint32_t ped = 0, vehicle = 0, vehicle_model = 0, blip = 0;
+  int slot = -1;         // for those in no match: which place of the tables is theirs that walking and driving keep, see SlotOf
   uint32_t tag = kNone;
   bool tag_shown = false;
   int team = -1;
@@ -470,6 +471,10 @@ struct Match {
   int hits = 0;                        // on the plane of a versus job, where nobody sees it
 };
 extern Match g_match;
+
+// Where the tables that walking and driving keep have somebody: the players of a match, and behind them the lobby of free roam.
+constexpr size_t kLobbyMost = 32, kDrivers = kMaxPlayers + kLobbyMost;
+inline size_t SlotOf(const Bot& bot) { return bot.slot >= 0 ? kMaxPlayers + size_t(bot.slot) % kLobbyMost : size_t(&bot - g_match.bots.data()) % kMaxPlayers; }
 
 inline Bot* BotAt(uint32_t player) {
   return player >= 1 && player <= g_match.bots.size() ? &g_match.bots[player - 1] : nullptr;

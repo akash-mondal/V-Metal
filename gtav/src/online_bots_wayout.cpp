@@ -75,7 +75,7 @@ struct Search {
     cells.push_back({at, -1, 0, false}), index[Key({})] = 0, open.push({0.0f, 0});
   }
 };
-std::array<Search, kMaxPlayers> g_search;
+std::array<Search, kDrivers> g_search;
 
 bool RoadAt(const Game& g, const Vec& at) {
   constexpr uint32_t kPublic = 0;
@@ -321,12 +321,12 @@ bool Jumps(const Game& g, Bot& bot, Search& s, uint32_t now) {
 }  // namespace
 
 bool LooksForWayOut(const Bot& bot) {
-  const Search& s = g_search[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  const Search& s = g_search[SlotOf(bot)];
   return s.state == Search::kLooks && s.vehicle == bot.vehicle;
 }
 
 bool OnWayOut(const Bot& bot) {
-  const Search& s = g_search[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  const Search& s = g_search[SlotOf(bot)];
   return (s.state == Search::kDrives || s.state == Search::kJumps) && s.vehicle == bot.vehicle;
 }
 
@@ -345,7 +345,7 @@ void Measure(const Game& g, const Bot& bot, Search& s) {
 // To a place with walls round it, by the side that is open. WayOut does it from here on; when that is over, CameIn tells
 // whether they stand before the opening, and from where the line leads in.
 void LookForWayIn(const Game& g, Bot& bot, const Vec& to, uint32_t now) {
-  Search& s = g_search[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  Search& s = g_search[SlotOf(bot)];
   s = {}, s.vehicle = bot.vehicle, s.seen_at = s.begun = now;
   const Vec at = g.Coords(bot.vehicle);
   const auto ground = [&](const Vec& p) { return Vec{p.x, p.y, g.Call(kGetGroundZ, {F(p.x), F(p.y), F(p.z + 1.0f), g.Scratch()}) ? AsFloat(rd(g.base, g.Scratch())) : p.z - 0.6f}; };
@@ -359,7 +359,7 @@ void LookForWayIn(const Game& g, Bot& bot, const Vec& to, uint32_t now) {
 // For a plane that has landed: over the apron and into the hangar. 0 as long as it is looked for, then 1 with the corners,
 // the next one last, or -1.
 int WayOverApron(const Game& g, Bot& bot, const Vec& to, float half, uint32_t now, std::vector<Vec>& corners) {
-  Search& s = g_search[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  Search& s = g_search[SlotOf(bot)];
   if (s.state != Search::kLooks || !s.in || s.wings <= 0 || s.vehicle != bot.vehicle || Distance2D(s.goal, to) > 3.0f || now - s.seen_at > 3000) {
     LookForWayIn(g, bot, to, now);
     s.wings = half;
@@ -383,18 +383,18 @@ int WayOverApron(const Game& g, Bot& bot, const Vec& to, float half, uint32_t no
 }
 
 bool LostWayIn(const Bot& bot) {
-  const Search& s = g_search[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  const Search& s = g_search[SlotOf(bot)];
   return s.in && !s.arrived && s.state == Search::kIdle;
 }
 
 // The opening they are after, whether they get there or not.
 void SawWayIn(const Bot& bot, Vec& at) {
-  const Search& s = g_search[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  const Search& s = g_search[SlotOf(bot)];
   if (s.in && s.mouth >= 0 && size_t(s.mouth) < s.mouths.size()) at = s.mouths[size_t(s.mouth)].at;
 }
 
 bool CameIn(const Bot& bot, Vec& from) {
-  const Search& s = g_search[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  const Search& s = g_search[SlotOf(bot)];
   if (!s.in || !s.arrived || s.mouth < 0) return false;
   return from = s.mouths[size_t(s.mouth)].at, true;
 }
@@ -403,7 +403,7 @@ bool CameIn(const Bot& bot, Vec& from) {
 bool WayOut(const Game& g, Bot& bot, const Vec& to, uint32_t now) {
   constexpr uint32_t kRest = 60000;
   constexpr float kNear = 170.0f;
-  const size_t player = size_t(&bot - g_match.bots.data()) % kMaxPlayers;
+  const size_t player = SlotOf(bot);
   Search& s = g_search[player];
   if (s.vehicle != bot.vehicle || now - s.seen_at > 20000 || now < s.begun) s = {}, s.vehicle = bot.vehicle;
   s.seen_at = now;
@@ -534,7 +534,7 @@ struct Afoot {
   }
   void Clear() { cells.clear(), index.clear(), way.clear(), open = {}, next = 0; }
 };
-std::array<Afoot, kMaxPlayers> g_afoot;
+std::array<Afoot, kDrivers> g_afoot;
 
 // Free for someone's shoulders, at the knee and at the chest.
 bool Passes(const Game& g, uint32_t ped, const Vec& from, const Vec& to) {
@@ -554,7 +554,7 @@ bool Passes(const Game& g, uint32_t ped, const Vec& from, const Vec& to) {
 
 // Called when somebody on foot has had to step out of where they stood wedged.
 void WedgedAgain(Bot& bot, const Vec& at, uint32_t now) {
-  Afoot& a = g_afoot[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  Afoot& a = g_afoot[SlotOf(bot)];
   if (!a.stuck_since || now - a.stuck_since > 90000 || Distance2D(at, a.stuck_at) > 12.0f) a.stuck_at = at, a.stuck_since = std::max(now, 1u), a.stuck = 0, a.walls.clear();
   a.stuck++;
 }
@@ -594,7 +594,7 @@ void PullsUp(const Game& g, Bot& bot, Afoot& a, const Vec& at, uint32_t now) {
 
 // True while they feel their way or walk it.
 bool FeelsWay(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t now) {
-  Afoot& a = g_afoot[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  Afoot& a = g_afoot[SlotOf(bot)];
   const Vec feet{at.x, at.y, at.z - 1.0f};
   const auto over = [&](uint32_t rest) { a.Clear(), a.state = Afoot::kIdle, a.stuck = 0, a.rests_until = now + rest, bot.doing = Doing::kNothing, bot.nearer_at = now; };
   if (now - a.seen_at > 15000) a.Clear(), a.state = Afoot::kIdle;
@@ -755,7 +755,7 @@ struct Leaves {
   std::vector<size_t> not_there;  // spots they found no way to
   Vec was;
 };
-std::array<Leaves, kMaxPlayers> g_leaves;
+std::array<Leaves, kDrivers> g_leaves;
 
 void Dismiss(const Game& g) {
   for (auto& s : g_shore.scouts) g.Delete(s.ped);
@@ -819,7 +819,7 @@ bool LeavesWater(const Game& g, uint32_t player, const Vec* to, uint32_t now) {
   Shore& s = g_shore;
   if (s.on && !std::any_of(g_leaves.begin(), g_leaves.end(), [](const Leaves& o) { return o.on; }) && now - s.used_at > 5000) Dismiss(g);
   const bool swims = Swims(g, bot.ped);
-  if (l.on && l.dry && swims) l.dry = false, g_afoot[size_t(&bot - g_match.bots.data()) % kMaxPlayers].wet = false;  // fallen in
+  if (l.on && l.dry && swims) l.dry = false, g_afoot[SlotOf(bot)].wet = false;  // fallen in
   if (!l.on) {
     // The game has found no way on foot to what they are to do, or several times to where they want to follow: it may only be
     // a gap between two parts of its map.
@@ -833,7 +833,7 @@ bool LeavesWater(const Game& g, uint32_t player, const Vec* to, uint32_t now) {
   }
   const auto ends = [&](uint32_t rest) {
     l.on = false, l.rests_until = now + rest, l.times = 0;
-    Afoot& mine = g_afoot[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+    Afoot& mine = g_afoot[SlotOf(bot)];
     mine.Clear(), mine.state = Afoot::kIdle, mine.wet = false, mine.surface = -1e6f, mine.stuck = 0, bot.doing = Doing::kNothing;
     return false;
   };
@@ -889,7 +889,7 @@ bool LeavesWater(const Game& g, uint32_t player, const Vec* to, uint32_t now) {
   }
   if (l.spot >= s.spots.size()) return ends(3000);
   const Vec goal = s.spots[l.spot].at;
-  Afoot& mine = g_afoot[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  Afoot& mine = g_afoot[SlotOf(bot)];
   if (!swims && Distance2D(at, goal) < 2.0f && std::fabs(at.z - goal.z) < 2.0f) {
     REXLOG_INFO("[online] {} {} and goes on on foot", bot.name, l.dry ? "is across" : "is out of the water");
     bot.no_way_at = 0;

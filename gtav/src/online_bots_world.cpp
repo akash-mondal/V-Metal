@@ -61,7 +61,7 @@ struct Wheels {
   uint32_t shut_many = 0;
   void NotThere(const Vec& at) { bad[bads++ % bad.size()] = at; }
 };
-std::array<Wheels, kMaxPlayers> g_wheels;
+std::array<Wheels, kDrivers> g_wheels;
 constexpr uint32_t kBoards = 40000;  // how long a mate waits for them
 
 void LetGo(const Game& g, Wheels& w, bool away = false) {
@@ -274,8 +274,8 @@ bool EdgeBeside(const Game& g, const Vec& at, float heading) {
 // True while they are at it.
 bool TurnsRound(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t now) {
   constexpr uint32_t kGetModelDimensions = 0x82C88388, kOnLeft = 7, kOnRight = 8, kBackWheelsLeft = 13, kBackWheelsRight = 14;
-  static std::array<Turn, kMaxPlayers> turns;
-  Turn& t = turns[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  static std::array<Turn, kDrivers> turns;
+  Turn& t = turns[SlotOf(bot)];
   if (t.vehicle != bot.vehicle || now - t.called_at > 3000) t = {bot.vehicle};
   t.called_at = now;
   const float heading = AsFloat(g.Call(kGetEntityHeading, {bot.vehicle}));
@@ -391,8 +391,8 @@ void RoadTo(const Game& g, Bot& bot, const Vec& to, float speed, uint32_t now, c
     uint32_t put_at = 0;
     int again = 0;
   };
-  static std::array<Still, kMaxPlayers> stills;
-  Still& still = stills[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  static std::array<Still, kDrivers> stills;
+  Still& still = stills[SlotOf(bot)];
   if (!still.since || Distance(at, still.at) > 2.5f || now - still.seen_at > 1500) still.at = at, still.since = std::max(now, 1u);
   if (!still.round_since || Distance(at, still.round) > 15.0f || now - still.seen_at > 1500) still.round = at, still.round_since = std::max(now, 1u);
   still.seen_at = now;
@@ -485,8 +485,8 @@ void RoadTo(const Game& g, Bot& bot, const Vec& to, float speed, uint32_t now, c
     float heading = 0, turned = 0, set = 0, may = 100.0f;
     uint32_t looked_at = 0;
   };
-  static std::array<Bends, kMaxPlayers> bends;
-  Bends& bend = bends[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  static std::array<Bends, kDrivers> bends;
+  Bends& bend = bends[SlotOf(bot)];
   if (const float went = Distance2D(at, bend.at); went > 10.0f) {
     const float heading = AsFloat(g.Call(kGetEntityHeading, {bot.vehicle}));
     bend.turned = went > 60.0f ? 0.0f : 0.9f * bend.turned + std::fabs(std::remainder(heading - bend.heading, 360.0f));
@@ -509,8 +509,8 @@ void RoadTo(const Game& g, Bot& bot, const Vec& to, float speed, uint32_t now, c
     Vec any_from;  // where they were held up; again thereabouts, and it is for a longer way
     int held = 0;
   };
-  static std::array<Open, kMaxPlayers> opens;
-  Open& open = opens[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  static std::array<Open, kDrivers> opens;
+  Open& open = opens[SlotOf(bot)];
   if (now - open.looked_at > 2000) {
     if (now - open.looked_at > 20000) open.road = false, open.goal_at = 0;  // another drive
     open.looked_at = now;
@@ -615,7 +615,7 @@ Vec PastThings(const Game& g, uint32_t player, const std::function<Vec(float)>& 
     uint32_t at = 0;
     float side = 0, far = 0;
   };
-  static std::array<Past, kMaxPlayers> all;
+  static std::array<Past, kDrivers> all;
   const Bot& bot = g_match.bots[player - 1];
   Past& past = all[player];
   const Vec at = g.Coords(bot.vehicle), up{0, 0, 0.8f};
@@ -667,7 +667,7 @@ bool RidesOn(const Game& g, uint32_t player, uint32_t vehicle, const Vec& to, ui
   struct Sits {
     uint32_t vehicle = 0, stands_since = 0, asked_at = 0;
   };
-  static std::array<Sits, kMaxPlayers> all;
+  static std::array<Sits, kDrivers> all;
   const uint32_t driver = g.Call(kGetPedInVehicleSeat, {vehicle, kNone, 0});
   const int who = driver && !g.Dead(driver) ? PlayerBehind(g, driver) : -1;
   const float left = Distance2D(g.Coords(vehicle), to);
@@ -749,11 +749,11 @@ bool ThroughTunnel(const Mission& m, uint32_t player, const Vec& to, uint32_t no
   const float goal = into ? there : kMouth, way = goal > here ? 1.0f : -1.0f;
   if (std::fabs(goal - here) < 22) return false;
   // A car for it, when there is one to be had out here; after half a minute without they run.
-  static std::array<uint32_t, kMaxPlayers> tried{};
+  static std::array<uint32_t, kDrivers> tried{};
   if (in || here < kMouth - 90 || (tried[player] && now - tried[player] > 200000)) tried[player] = 0;
   else if (!tried[player]) tried[player] = std::max(now, 1u);
   if (tried[player] && now - tried[player] < 30000 && TakesCar(m, player, to, now)) return true;
-  static std::array<uint32_t, kMaxPlayers> seen{};
+  static std::array<uint32_t, kDrivers> seen{};
   if (now - seen[player] > 6000) REXLOG_INFO("[online] {} goes through the tunnel, {:.0f} m, {}", bot.name, std::fabs(goal - here), in ? "in a car" : "on foot");
   seen[player] = now;
   const auto ahead = [&](float far) { return TunnelAt(way > 0 ? std::min(here + far, goal) : std::max(here - far, goal)); };

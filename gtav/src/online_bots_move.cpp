@@ -100,8 +100,8 @@ bool OpensAhead(const Game& g, Bot& bot, const Vec& at, bool hurries) {
     struct Block {
       uint32_t thing = 0, times = 0;
     };
-    static std::array<Block, kMaxPlayers> blocks;
-    Block& block = blocks[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+    static std::array<Block, kDrivers> blocks;
+    Block& block = blocks[SlotOf(bot)];
     const bool crew = g_match.mode == Mode::kMission && Mission{{g}}.Coop(), empty = type == kVehicle && !g.Call(kGetPedInVehicleSeat, {thing, kNone, 0});
     if (crew && (empty || type == kObject)) {
       static std::array<uint32_t, 8> known{};  // what has not opened for one of them does not open for the next one either
@@ -123,8 +123,8 @@ bool OpensAhead(const Game& g, Bot& bot, const Vec& at, bool hurries) {
 }  // namespace
 
 void ForGates(const Game& g, Bot& bot, const Vec& to, uint32_t now) {
-  static std::array<uint32_t, kMaxPlayers> s_probed{};
-  uint32_t& probed = s_probed[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  static std::array<uint32_t, kDrivers> s_probed{};
+  uint32_t& probed = s_probed[SlotOf(bot)];
   const Vec at = g.Coords(bot.vehicle);
   const bool hurries = int32_t(bot.hurries_until - now) > 0;  // no time to try it three times at a road block
   if (now - probed < (hurries ? 300 : 900) || g_match.mode == Mode::kRace || Distance2D(at, to) < 12.0f || bot.doing != Doing::kElsewhere || now - bot.tasked_at < 1500) return;
@@ -175,8 +175,8 @@ int AtGate(const Game& g, Bot& bot, const Vec& at, uint32_t now) {
   struct Wait {
     uint32_t door = kNone, since = 0, seen_at = 0, tries = 0;
   };
-  static std::array<Wait, kMaxPlayers> waits;
-  Wait& w = waits[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  static std::array<Wait, kDrivers> waits;
+  Wait& w = waits[SlotOf(bot)];
   const Vec ahead = bot.goal - at;
   const float length = std::max(1.0f, Distance2D(bot.goal, at));
   for (uint32_t i = 0; i < kDoorsMost; i++) {
@@ -311,7 +311,7 @@ bool ThroughVaultDoor(const Game& g, uint32_t player, const Vec* to, uint32_t no
   static constexpr Vault kVaults[] = {
       {{-2959.6f, 482.35f, 14.0f}, {-2950.0f, 489.5f, 19.5f}, {-2957.85f, 483.7f, 15.7f}, {-2957.85f, 481.1f, 15.7f}},  // the bank on the Great Ocean Highway
   };
-  static std::array<uint32_t, kMaxPlayers> passing{};
+  static std::array<uint32_t, kDrivers> passing{};
   Bot& bot = g_match.bots[player - 1];
   const Vec at = g.Coords(bot.ped);
   for (const Vault& v : kVaults) {
@@ -344,10 +344,10 @@ namespace {
 struct Halt {
   uint32_t ped = 0, since = 0, seen_at = 0, runs_until = 0;
 };
-std::array<Halt, kMaxPlayers> g_halts;
+std::array<Halt, kDrivers> g_halts;
 
 Halt& HaltOf(const Bot& bot) {
-  Halt& h = g_halts[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  Halt& h = g_halts[SlotOf(bot)];
   if (h.ped != bot.ped) h = {bot.ped};
   return h;
 }
@@ -387,10 +387,10 @@ struct FarLadder {
   Vec from, end;
   uint32_t since = 0, until = 0;
 };
-std::array<FarLadder, kMaxPlayers> g_far_ladders;
+std::array<FarLadder, kDrivers> g_far_ladders;
 
 bool OnFarLadder(const Game& g, Bot& bot, const Vec& at, uint32_t now) {
-  FarLadder& l = g_far_ladders[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  FarLadder& l = g_far_ladders[SlotOf(bot)];
   if (!l.until) return false;
   if (Distance(at, l.from) > (l.from.z < 2.0f ? 12.0f : 4.0f) || now - l.since > 60000) return l = {}, false;  // something else has happened to them
   if (int32_t(now - l.until) < 0) return true;
@@ -419,7 +419,7 @@ bool TakesFarLadder(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint3
   }
   if (best > std::fabs(whole) - 2.0f) return false;
   const float high = std::fabs(end.z - at.z);
-  g_far_ladders[size_t(&bot - g_match.bots.data()) % kMaxPlayers] = {at, end, now, std::max(1u, now + 1500 + uint32_t(high / kSpeed * 1000.0f))};
+  g_far_ladders[SlotOf(bot)] = {at, end, now, std::max(1u, now + 1500 + uint32_t(high / kSpeed * 1000.0f))};
   g.Call(kTaskStandStill, {bot.ped, kNone});
   REXLOG_INFO("[online] {} takes a ladder nobody sees, {:.0f} m", bot.name, high);
   return true;
@@ -443,7 +443,7 @@ bool GetsUpThere(const Game& g, const Bot& bot, const Vec& at, const Vec& to, ui
     }
     if (g.OnScreen(end, 1.5f)) continue;
     const float seconds = std::fabs(end.z - at.z) / 1.3f + Distance2D(end, at) / 2.5f;
-    g_far_ladders[size_t(&bot - g_match.bots.data()) % kMaxPlayers] = {at, end, now, std::max(1u, now + 1500 + uint32_t(std::min(50.0f, seconds) * 1000.0f))};
+    g_far_ladders[SlotOf(bot)] = {at, end, now, std::max(1u, now + 1500 + uint32_t(std::min(50.0f, seconds) * 1000.0f))};
     g.Call(kTaskStandStill, {bot.ped, kNone});
     REXLOG_WARN("[online] {} HELPED: climbs unseen {} {:.0f} {:.0f} {:.0f}, {:.0f} m off, the game knows no way there", bot.name, down ? "down to" : "to", end.x, end.y, end.z, Distance(end, at));
     return true;
@@ -474,8 +474,8 @@ bool WalksIntoBase(const Game& g, Bot& bot, uint32_t now) {
     size_t next = 0;
     uint32_t used_at = 0, climbs_at = 0;
   };
-  static std::array<Way, kMaxPlayers> s_ways{};
-  Way& w = s_ways[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  static std::array<Way, kDrivers> s_ways{};
+  Way& w = s_ways[SlotOf(bot)];
   const Vec at = g.Coords(bot.ped);
   if (!w.used_at || now - w.used_at > 8000 || Distance2D(at, kBaseWay[w.next]) > 75.0f) {
     size_t near = 0;
@@ -509,8 +509,8 @@ bool WalksIntoBase(const Game& g, Bot& bot, uint32_t now) {
 // and one that is not locked but stays shut lets them pass.
 void OpensOnFoot(const Game& g, Bot& bot, const Vec& at, uint32_t now) {
   constexpr uint32_t kGetEntityType = 0x82C9B4E8, kObject = 3, kSetStateOfClosestDoor = 0x82CE2F10, kGetStateOfClosestDoor = 0x82CE2F48;
-  static std::array<uint32_t, kMaxPlayers> s_probed{}, s_told{};
-  const size_t i = size_t(&bot - g_match.bots.data()) % kMaxPlayers;
+  static std::array<uint32_t, kDrivers> s_probed{}, s_told{};
+  const size_t i = SlotOf(bot);
   if (now - s_probed[i] < 700) return;
   s_probed[i] = now;
   const float turn = AsFloat(g.Call(kGetEntityHeading, {bot.ped})) * 0.0174533f;
@@ -556,8 +556,8 @@ bool OffTheDeck(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t 
     uint32_t since = 0, seen = 0, stroke_at = 0, strokes = 0;
     Vec down;
   };
-  static std::array<Deck, kMaxPlayers> decks;
-  Deck& d = decks[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  static std::array<Deck, kDrivers> decks;
+  Deck& d = decks[SlotOf(bot)];
   if (d.stroke_at && now - d.stroke_at < kStroke) return true;
   if (Distance(at, to) < 6.0f || !g.Call(kIsPedOnVehicle, {bot.ped})) return false;
   if (!d.since || now - d.seen > 6000) d = {now};
@@ -606,8 +606,8 @@ bool Squeezes(const Game& g, Bot& bot, const Vec& at, const Vec& to, uint32_t no
     Vec at;
     uint32_t since = 0, seen = 0, until = 0, tried = 0;  // the directions so far, a bit each
   };
-  static std::array<Wedge, kMaxPlayers> wedges;
-  Wedge& w = wedges[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  static std::array<Wedge, kDrivers> wedges;
+  Wedge& w = wedges[SlotOf(bot)];
   if (w.until && int32_t(w.until - now) > 0) return w.seen = now, true;
   if (now - w.seen > 8000 || Distance2D(at, w.at) > 1.6f) w = {at, now};  // some look at their way every few seconds only
   w.seen = now;
@@ -655,8 +655,8 @@ void WalkTo(const Game& g, Bot& bot, const Vec& to, uint32_t now) {
     Vec at{1e6f, 1e6f, 0};
     uint32_t seen = 0, slid = 0;
   };
-  static std::array<Rungs, kMaxPlayers> s_rungs{};
-  Rungs& rungs = s_rungs[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  static std::array<Rungs, kDrivers> s_rungs{};
+  Rungs& rungs = s_rungs[SlotOf(bot)];
   if (g.Call(kGetIsTaskActive, {bot.ped, kOnLadder})) rungs.at = at, rungs.seen = now;
   if (rungs.seen && now - rungs.seen < 5000 && Distance2D(at, rungs.at) < 3.0f && g.Call(kIsPedFalling, {bot.ped})) {
     g.Call(kSetEntityVelocity, {bot.ped, 0, 0, F(-3.0f)});
@@ -664,8 +664,8 @@ void WalkTo(const Game& g, Bot& bot, const Vec& to, uint32_t now) {
     rungs.slid = rungs.seen = now;
   }
   // On a ladder: to its end first. A new way would take them off it.
-  static std::array<uint32_t, kMaxPlayers> ladders{};  // since when
-  uint32_t& ladder = ladders[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  static std::array<uint32_t, kDrivers> ladders{};  // since when
+  uint32_t& ladder = ladders[SlotOf(bot)];
   if (g.Call(kGetIsTaskActive, {bot.ped, kOnLadder}) && (!ladder || now - ladder < 40000)) {
     if (!ladder) {
       ladder = std::max(now, 1u);
@@ -699,8 +699,8 @@ void WalkTo(const Game& g, Bot& bot, const Vec& to, uint32_t now) {
     uint32_t times = 0;
     float away = 0;
   };
-  static std::array<Helped, kMaxPlayers> s_helped;
-  Helped& helped = s_helped[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  static std::array<Helped, kDrivers> s_helped;
+  Helped& helped = s_helped[SlotOf(bot)];
   if (Distance(helped.to, to) > 3.0f || away < helped.away - 6.0f) helped = {to, 0, away};
   if (bot.detour > 9 && away > 4.0f && Distance(at, g_match.viewer) > 40 && !g.OnScreen(at, 1.5f)) {
     const Vec leg = Leg(at, to, std::min(25.0f, 0.5f * away), 0);
@@ -735,8 +735,8 @@ void WalkTo(const Game& g, Bot& bot, const Vec& to, uint32_t now) {
     Vec to, at;
     uint32_t since = 0, moved_at = 0, none_at = 0;
   };
-  static std::array<Whole, kMaxPlayers> wholes;
-  Whole& whole = wholes[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  static std::array<Whole, kDrivers> wholes;
+  Whole& whole = wholes[SlotOf(bot)];
   constexpr uint32_t kGetNavmeshRouteResult = 0x82D3CEE8, kNoRoute = 2, kRoute = 3;
   // Indoors too, as soon as the straight line has led nowhere: down the stairs and round to a vault they first get farther away.
   const bool winds = away > 3 && (bot.detour || (whole.since && now - whole.since < 60000 && Distance(whole.to, to) < 3.0f));
@@ -793,8 +793,8 @@ bool BySight(const Game& g, Bot& bot, const Vec& to, float speed, uint32_t now) 
     Vec at;
     uint32_t since = 0, seen_at = 0;
   };
-  static std::array<Moved, kMaxPlayers> all;
-  Moved& moved = all[size_t(&bot - g_match.bots.data()) % kMaxPlayers];
+  static std::array<Moved, kDrivers> all;
+  Moved& moved = all[SlotOf(bot)];
   if (bot.backing_until) return false;
   const Vec at = g.Coords(bot.vehicle);
   if (!moved.since || Distance(at, moved.at) > 3.0f || now - moved.seen_at > 3000) moved.at = at, moved.since = std::max(now, 1u);
