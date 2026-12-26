@@ -746,6 +746,7 @@ REX_HOOK_RAW(sub_82CE9CA8) {
           }
           if (cmd == "bots") REXLOG_INFO("[controls] debug bots: {}", gtav::online::bots::Describe(ctx, base));
           if (cmd == "entities") REXLOG_INFO("[controls] debug entities:{}", gtav::online::bots::g_entities_text);
+          if (cmd == "life") gtav::online::bots::g_life_wish = std::atoi(arg.c_str());
           if (cmd == "swap") gtav::online::bots::g_swap_asked = std::atoi(arg.c_str());  // whose body, 0 = the player's
           if (cmd == "wheel") gtav::online::bots::g_wheel_shown = std::atoi(arg.c_str());  // -1 off, 0 shown, 1-4 a place chosen
           if (cmd == "things") REXLOG_INFO("[controls] debug things: {}", gtav::online::bots::g_things_text);

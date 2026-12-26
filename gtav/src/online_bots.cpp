@@ -54,6 +54,9 @@ std::mt19937& Rng() {
 
 }  // namespace
 
+SameDice::SameDice(uint32_t seed) : before(new std::mt19937(Rng())) { Rng().seed(seed); }
+SameDice::~SameDice() { Rng() = *static_cast<std::mt19937*>(before), delete static_cast<std::mt19937*>(before); }
+
 int Random(int below) { return below > 0 ? int(Rng()() % uint32_t(below)) : 0; }
 float Random(float low, float high) { return low + (high - low) * float(Rng()() % 100001) / 100000.0f; }
 
@@ -810,7 +813,7 @@ Scope Where(PPCContext& ctx, uint8_t* base) {
     case kFreemodeScript: {
       static uint32_t roam_frame = 0;
       OnePersonMayPlay(g);
-      if (frame != roam_frame) roam_frame = frame, RoamTick(g);
+      if (frame != roam_frame) roam_frame = frame, RoamTick(g), LifeTick(g, LobbyAway(g), Indoors(g));
       if (std::vector<Bot>* shown = RoamShown()) g_people = shown, g_people_count = 1, scope = kInRoam;
       break;
     }
@@ -1045,7 +1048,7 @@ std::string Describe(PPCContext& ctx, uint8_t* base) {
                           there ? Distance(g.Coords(b.ped), g.Coords(enemy)) : -1.0f, there ? g.Call(kHasEntityClearLosToEntity, {b.ped, enemy, 17}) : 0, g.Call(0x82D0C2C0, {b.ped}));
     }
   }
-  return text + RoamDescribe();
+  return text + RoamDescribe() + LifeDescribe();
 }
 
 void Install() {

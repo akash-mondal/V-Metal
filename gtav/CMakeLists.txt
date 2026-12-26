@@ -71,6 +71,7 @@ set(GTAV_SOURCES
     src/online_bots_parachute.cpp
     src/online_bots_people.cpp
     src/online_bots_pilot.cpp
+    src/online_bots_life.cpp
     src/online_bots_lift.cpp
     src/online_bots_wayout.cpp
     src/online_bots_world.cpp

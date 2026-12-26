@@ -16,6 +16,7 @@ void Install();
 std::string Describe(PPCContext& ctx, uint8_t* base);  // everyone in the match, for tests
 extern std::string g_entities_text;   // everything of the job that is there
 extern std::atomic<int> g_swap_asked, g_wheel_shown;  // change places with the crew, for tests (online_bots_swap.cpp)
+extern std::atomic<int> g_life_wish;  // a line of the table of free roam, for tests (online_bots_life.cpp)
 extern std::string g_things_text;     // what every team has to do just now, for tests
 
 // The player can change places with the crew now (the touch controls show the wheel's button).

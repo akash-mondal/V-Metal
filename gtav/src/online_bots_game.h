@@ -607,6 +607,19 @@ void FirstInCrew(const Game& g, size_t who);
 
 // About in free roam (online_bots_roam.cpp).
 void RoamTick(const Game& g);
+bool LobbyAway(const Game& g);  // the player does something in which nobody else of the lobby is about
+bool Indoors(const Game& g);    // at home, or in a shop
+void LifeTick(const Game& g, bool busy, bool indoors);
+std::string LifeDescribe();
+
+// While one of these lives, the dice fall as this seed says; afterwards they go on as before.
+struct SameDice {
+  explicit SameDice(uint32_t seed);
+  ~SameDice();
+  SameDice(const SameDice&) = delete;
+  SameDice& operator=(const SameDice&) = delete;
+  void* before;
+};
 std::vector<Bot>* RoamShown();  // whom free roam's script knows just now, or null
 uint32_t RoamWeapon();          // what they killed the player with
 void RoamAsked();               // the player asks them for a duel

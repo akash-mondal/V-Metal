@@ -108,7 +108,7 @@ const char* Busy(const Game& g, const You& you) {
   if (g_match.mode == Mode::kImpromptu || (!g_match.thread && g.Global(kStart) != kIdle)) return kDuel;
   if (g_match.thread) return "a job";
   const uint32_t mine = PlayerInfo(0), state = PlayerState(0);
-  if (!you.dead && (g.Global(state) != 4 || !g.Global(kPlayerOk))) return "not in play";
+  if (!you.dead && g.Global(state) != 4) return "not in play";
   if (g.Global(mine) != kNone) return "an activity";
   if ((g.Global(mine + 14) & 1) || (g.Global(mine + 49) & 1)) return "an activity begins";
   if (const uint32_t lobby = g.Global(mine + 163); lobby >= 1 && lobby <= 37) return "a lobby";
@@ -480,6 +480,22 @@ bool RoamPlace(const Game& g, Vec& at, float& heading) {
   r->handed = true;
   REXLOG_INFO("[online] roam: {} goes into the duel", r->name);
   return true;
+}
+
+// Those of the lobby stay for less than a duel needs: only what has the player to itself sends them away.
+bool LobbyAway(const Game& g) {
+  for (uint32_t at : {kShops, kStart, kPlayerOk})
+    if (!g.HasGlobal(at)) return true;
+  if (g_match.thread || g_match.mode == Mode::kImpromptu || g.Global(kStart) != kIdle) return true;
+  const uint32_t mine = PlayerInfo(0), state = PlayerState(0), lobby = g.Global(mine + 163);
+  if (!g.Dead(g.Call(kPlayerPedId, {})) && g.Global(state) != 4) return true;  // not kPlayerOk: free roam clears and sets it anew every frame, and this may come in between
+  return g.Global(mine) != kNone || (g.Global(mine + 14) & 1) || (g.Global(mine + 49) & 1) || (lobby >= 1 && lobby <= 37) || g.Global(kInCutscene) || g.Call(kIsCutsceneActive, {}) || g.Global(kNotPlain) ||
+         g.Call(kIsInTutorialSession, {}) || g.Call(kIsPlayerSwitchInProgress, {});
+}
+
+bool Indoors(const Game& g) {
+  const uint32_t mine = PlayerInfo(0);
+  return g.HasGlobal(kShops) && (int32_t(g.Global(mine + 239)) > 0 || (g.Global(mine + 237) & 3) || int32_t(g.Global(kShops)) > 0);
 }
 
 // Once a frame, from free roam's own script and before it looks at anyone.
